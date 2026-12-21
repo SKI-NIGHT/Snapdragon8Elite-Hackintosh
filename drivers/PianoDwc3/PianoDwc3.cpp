@@ -82,6 +82,7 @@
 #include "BtRpmh.h"           // package/PianoBluetooth: one VRM transaction on apps DRV-2 (and PianoKeyboard's CmdDb.h lookup)
 #include "ChargerPmic.h"      // package/PianoPower: the PMIC's Type-C block, found read only (only where no other kext reads it)
 #include "../common/PianoIrq.h"
+#include "../include/PianoUsbSpiMux.h"
 #include <PianoPowerContract.h>
 #include <PianoPerfInput.h>   // the input boost's event to PianoThermal (2026-11-22)
 namespace { pianoperf::InputNotifier gPerfInput; }   // PianoThermal's input boost (PianoPerfInput.h)
@@ -2025,7 +2026,7 @@ void usbStatus()
           gArgs.sleepUsb, gSleep.sleeps(), gSleep.wakes(), gSleep.deferred(), gSleep.lost());
   cprintf("wait: %s, tier %s; SPI 133: %s, %llu handled, %llu strays, %u missed\n",
           !gArgs.idle ? "1 ms loop (piano-usb-idle=0)" : gIrqMode ? "interrupt" : "polled, adaptive", tierName(gTier),
-          gIrqLine.up ? (gIrqLine.tripped ? "disabled (storm)" : "attached") : "not attached", (unsigned long long)gIrqLine.count(),
+          gIrqLine.up ? (gIrqLine.tripped ? "disabled (storm)" : "attached") : "not attached", (unsigned long long)piano_usb_spi133_count(),
           (unsigned long long)gIrqLine.strays, gIrqMiss.total);
   if (gArgs.hid)
     cprintf("hid: keyboard %s pointer %s; port 2 DTR %x; %u commands (keyboard %u consumer %u pointer %u), %u releases, %u auto-releases, "
@@ -2060,6 +2061,7 @@ void coreInterrupt(void *)
     return;
   }
   if (gIrqLine.stray()) {
+    piano_usb_spi133_trip(pianousb::kSpiOwnerDevice);
     wr32(gDwc.va + GEVNTSIZ, size | GEVNTSIZ_INTMASK);
     dsb();
     gWake.kick();
@@ -2069,9 +2071,18 @@ void coreInterrupt(void *)
 bool attachCoreInterrupt()
 {
   const uint32_t id = pianoirq::intid(pianoirq::kSpiDwc3);
-  const IOReturn r = gIrqLine.attach(id, false, coreInterrupt, nullptr);
+  uint64_t window = 0;
+  nanoseconds_to_absolutetime(100 * 1000 * 1000ull, &window);
+  gIrqLine.id = id;
+  gIrqLine.edge = false;
+  gIrqLine.tripped = false;
+  gIrqLine.guard = pianoirq::stormGuard(window, 2000);
+  const int rc = piano_usb_spi133_claim(pianousb::kSpiOwnerDevice, coreInterrupt, nullptr, 1, &gIrqLine.readback, &gIrqLine.router);
+  const IOReturn r = rc == 0 ? kIOReturnSuccess : IOReturn(rc);
+  gIrqLine.result = r;
+  gIrqLine.up = (r == kIOReturnSuccess);
   const uint32_t rb = gIrqLine.readback;
-  gHal.note("irq: SPI %u (INTID %u, level) %s (%#x): readback %#x (group 1 %u, enabled %u, edge %u, priority %#x), router %#llx; %s",
+  gHal.note("irq: SPI %u (INTID %u, level, shared mux) %s (%#x): readback %#x (group 1 %u, enabled %u, edge %u, priority %#x), router %#llx; %s",
             pianoirq::kSpiDwc3, id, r == kIOReturnSuccess ? "attached" : "NOT attached", r, rb, rb & 1, (rb >> 1) & 1, (rb >> 2) & 1,
             (rb >> 8) & 0xff, (unsigned long long)gIrqLine.router,
             r == kIOReturnSuccess ? "events wake the USB thread (periods: busy 10 ms, port open 20 ms, configured 200 ms, no host 1 s)"
@@ -2084,7 +2095,9 @@ void irqOff(const char *why)
   gIrqMode = false;
   gHal.wr(dwc3::GEVNTSIZ, dwc3::GEVNTSIZ_INTMASK | Layout::kEventBytes);
   gHal.barrier();
-  gHal.note("irq: off (%s): %llu handled, %llu strays, %u missed; polled from now on", why, (unsigned long long)gIrqLine.count(),
+  piano_usb_spi133_release(pianousb::kSpiOwnerDevice);
+  gIrqLine.up = false;
+  gHal.note("irq: off (%s): %llu handled, %llu strays, %u missed; released SPI 133 mux", why, (unsigned long long)piano_usb_spi133_count(),
             (unsigned long long)gIrqLine.strays, gIrqMiss.total);
 }
 
@@ -2499,6 +2512,10 @@ void usbThread(void *, wait_result_t)
       }
       if (why) {
         const bool ok = coldRestart(sim, why);
+        if (ok && gArgs.irq && !gIrqMode) {
+          gIrqMiss = pianoirq::missGuard(3);
+          gIrqMode = attachCoreInterrupt();
+        }
         lastReport = nowNs();
         lastActivity = lastEvent = lastReport / 1000000;
         if (!ok) {
@@ -2525,7 +2542,8 @@ void usbThread(void *, wait_result_t)
       if (release) {
         if (!handoffRelease()) { handoffPark(); continue; }
         handoffPark();
-        gIrqMode = false;   // after a hand-off the thread polls (the line may be Apple's xHCI's by then)
+        gIrqMiss = pianoirq::missGuard(3);
+        gIrqMode = gArgs.irq && attachCoreInterrupt();
         lastReport = nowNs();
         lastActivity = lastEvent = lastReport / 1000000;
         continue;
@@ -2580,7 +2598,7 @@ void usbThread(void *, wait_result_t)
     if (events || moved || kicked) lastActivity = now;
     kicked = false;
     if (events) continue;   // as before: more may have come meanwhile
-    if (gIrqMode && !gIrqLine.live()) irqOff("storm: the line stayed up with nothing to mask; disabled at the GIC");
+    if (gIrqMode && !piano_usb_spi133_live(pianousb::kSpiOwnerDevice)) irqOff("storm: the line stayed up with nothing to mask; disabled at the GIC");
     UsbActivity a{};
     a.configured = gGadget.configured();
     a.netUp = gGadget.netLinkUp();
@@ -2617,7 +2635,7 @@ void usbThread(void *, wait_result_t)
     if (wakes.due(nowNs() / 1000000, &w)) {
       gHal.note("idle: %u wakeups in %u s, irq %u (kick %u, timer %u; passes busy %u open %u configured %u no-host %u; %s; link state %u, "
                 "configuration %u; SPI 133 count %llu)", w.wakeups, w.seconds, w.irqs, w.kicks, w.timeouts, passes[0], passes[1], passes[2],
-                passes[3], gIrqMode ? "interrupt" : "polled", a.linkState, gGadget.stats.configuration, (unsigned long long)gIrqLine.count());
+                passes[3], gIrqMode ? "interrupt" : "polled", a.linkState, gGadget.stats.configuration, (unsigned long long)piano_usb_spi133_count());
       for (uint32_t &n : passes) n = 0;
     }
   }

@@ -60,6 +60,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
@@ -78,6 +79,7 @@
 #include "SmmuStream.h"
 #include "ChargerPmic.h"
 #include "../common/PianoIrq.h"
+#include "../include/PianoUsbSpiMux.h"
 #include "UcsiClient.h"       // levels 3/4: the UCSI client (H4)
 #include "PortRole.h"         // the witnesses and the role switch
 #include "UsbHandoff.h"       // PianoDwc3's side of the hand-off (package/PianoDwc3)
@@ -916,6 +918,7 @@ constexpr const char *kStackGate = "PianoUsbHostStack";   // the IOResources gat
 struct NubIrq {
   pianousbhost::NubSource<IOInterruptAction, OSObject, IOService> src;
   volatile bool polled, pollThread, lineTried;
+  thread_call_t stormCall;
   pianoirq::SpiLine line;
   pianoirq::StormGuard storm;
   pianoirq::Waiter pollWake;
@@ -926,25 +929,30 @@ NubIrq gNubIrq;
 
 void lineMask()
 {
-  NubIrq &q = gNubIrq;
-  if (q.line.up && q.line.gicd) {
-    wr32(q.line.gicd + pianoirq::gicdIcenabler(q.line.id), pianoirq::gicdBit(q.line.id));
-    dsb();
-  }
+  piano_usb_spi133_mask(pianousb::kSpiOwnerHost);
 }
 void lineUnmask()
 {
-  NubIrq &q = gNubIrq;
-  if (q.line.up && q.line.gicd && !q.line.tripped) {
-    wr32(q.line.gicd + 0x100 + 4 * (q.line.id / 32), pianoirq::gicdBit(q.line.id));   // GICD_ISENABLER
-    dsb();
-  }
+  if (!gNubIrq.line.tripped) piano_usb_spi133_unmask(pianousb::kSpiOwnerHost);
 }
 void nubSleep(unsigned ms) { IOSleep(ms); }
 bool nubQuiesce(bool endSession)
 {
   lineMask();
-  return endSession ? gNubIrq.src.close(nubSleep, 1000) : gNubIrq.src.quiesce(nubSleep, 1000);
+  const bool ok = endSession ? gNubIrq.src.close(nubSleep, 1000) : gNubIrq.src.quiesce(nubSleep, 1000);
+  if (endSession) {
+    piano_usb_spi133_release(pianousb::kSpiOwnerHost);
+    gNubIrq.line.up = false;
+    gNubIrq.lineTried = false;
+  }
+  return ok;
+}
+
+void startPollThread();
+void nubStormFallback(thread_call_param_t, thread_call_param_t)
+{
+  startPollThread();
+  gNubIrq.pollWake.kick();
 }
 
 void nubPrimary(void *)
@@ -953,10 +961,12 @@ void nubPrimary(void *)
   pianoirq::bump(q.entries);
   if (q.storm.stray(mach_absolute_time())) {
     const bool first = !q.line.tripped;
-    q.line.disable();
+    q.line.tripped = true;
+    piano_usb_spi133_trip(pianousb::kSpiOwnerHost);
     if (first) {
       q.polled = true;
-      q.pollWake.kick();
+      if (q.pollThread) q.pollWake.kick();
+      else if (q.stormCall) thread_call_enter(q.stormCall);
     }
     return;
   }
@@ -1019,16 +1029,22 @@ IOReturn PianoUsbHostNub::registerInterrupt(int source, OSObject *target, IOInte
     uint64_t window = 0;
     nanoseconds_to_absolutetime(100 * 1000 * 1000ull, &window);
     q.storm = pianoirq::stormGuard(window, 20000);
-    const IOReturn r = q.line.attach(pianoirq::intid(pianohw::kDwc3Spi), false, nubPrimary, nullptr);
+    q.line.id = pianoirq::intid(pianohw::kDwc3Spi);
+    q.line.tripped = false;
+    const int rc = piano_usb_spi133_claim(pianousb::kSpiOwnerHost, nubPrimary, nullptr, 0, &q.line.readback, &q.line.router);
+    const IOReturn r = rc == 0 ? kIOReturnSuccess : IOReturn(rc);
+    q.line.result = r;
+    q.line.up = (r == kIOReturnSuccess);
     if (r == kIOReturnSuccess)
-      note("nub: SPI %u (INTID %u, level) attached, readback %#x router %#llx; masked until enabled", pianohw::kDwc3Spi, q.line.id,
+      note("nub: SPI %u (INTID %u, level, shared mux) attached, readback %#x router %#llx; masked until enabled", pianohw::kDwc3Spi, q.line.id,
            q.line.readback, (unsigned long long)q.line.router);
     else
-      note("nub: SPI %u not attached (%#x: taken by PianoDwc3's piano-usb-irq=1?): polled every 1 ms", pianohw::kDwc3Spi, r);
+      note("nub: SPI %u not attached (%#x): polled every 1 ms", pianohw::kDwc3Spi, r);
   }
   lineMask();
-  q.polled = !q.line.live();
-  startPollThread();
+  if (!q.stormCall) q.stormCall = thread_call_allocate(nubStormFallback, nullptr);
+  q.polled = !piano_usb_spi133_live(pianousb::kSpiOwnerHost);
+  if (q.polled) startPollThread();
   if (!q.src.install(target, handler, refCon, this)) return kIOReturnNoResources;
   if (q.logged < 8) {
     q.logged++;
