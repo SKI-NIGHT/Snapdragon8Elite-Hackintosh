@@ -50,8 +50,12 @@ int main()
   CHECK(handoffDecide(kHoFailed, kAskReclaim) == HandoffDo::reclaim);
   CHECK(handoffDecide(kHoDevice, kAskReclaim) == HandoffDo::nothing);
   CHECK(handoffDecide(kHoDevice, kAskState) == HandoffDo::nothing);
+  CHECK(handoffDecide(kHoReleasing, kAskRelease) == HandoffDo::nothing);
+  CHECK(handoffDecide(kHoReleasing, kAskReclaim) == HandoffDo::nothing);
   CHECK(handoffSettled(kAskRelease, kHoReleased) && handoffSettled(kAskRelease, kHoFailed) && !handoffSettled(kAskRelease, kHoDevice));
   CHECK(handoffSettled(kAskReclaim, kHoDevice) && !handoffSettled(kAskReclaim, kHoReleased));
+  CHECK(!handoffSettled(kAskCancel, kHoReleasing) && handoffSettled(kAskCancel, kHoReleased) && handoffSettled(kAskCancel, kHoUnsafe));
+  CHECK(handoffStateName(kHoReleasing)[0] == 'r');
   CHECK(handoffCoreFree(false, kHoOff));                                     // no PianoDwc3: the core is ours
   CHECK(!handoffCoreFree(true, kHoOff) && !handoffCoreFree(true, kHoDevice) && !handoffCoreFree(true, kHoStarting));
   CHECK(handoffCoreFree(true, kHoReleased) && !handoffCoreFree(true, kHoFailed) && !handoffCoreFree(true, kHoUnsafe));

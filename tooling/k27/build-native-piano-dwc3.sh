@@ -31,7 +31,8 @@ KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
   --library-prefix __ZN19IONetworkController --library-prefix __ZNK19IONetworkController --library-prefix __ZN15IONetworkMedium \
   --library-prefix __ZN18IONetworkInterface --library-prefix __ZN19IOEthernetInterface \
   --library-prefix __ZN18IOBasicOutputQueue \
-  --library-prefix _sm8750_gcc_vote_owner --library-prefix _sm8750_rpmh_drv2_owner --library-prefix _piano_spmi_words | cut -c1-160
+  --library-prefix _sm8750_gcc_vote_owner --library-prefix _sm8750_rpmh_drv2_owner --library-prefix _piano_spmi_words \
+  --library-prefix _sm8750_apps_smmu_owner | cut -c1-160
 # The KC builder checks one vtable per descriptor ("vtable": PianoUsbHID's, at every link). The descriptor's "extra_vtables"
 # (PianoUsbNet against IOEthernetController) are checked here, each by a link of PianoDwc3 with its library PianoA830 (a few seconds)
 # into out/k27/kext-check, removed again; a problem slot fails the build. Skipped without the kernel or the KC base, and (with a note)
@@ -41,6 +42,8 @@ if [ -f "$KERNEL" ] && [ -f "${KC_BASE:-$K/out/kc/kc27.bin}" ] && [ ! -f "$D/out
   echo "extra vtable check skipped: no PianoA830 objects yet (its library; tooling/k27/build-native-piano-a830.sh)" >&2
 elif [ -f "$KERNEL" ] && [ -f "${KC_BASE:-$K/out/kc/kc27.bin}" ]; then
   mkdir -p "$D/out/k27/kext"
+  STANDIN=$D/out/k27/kext/ARMPlatformStandIn.json
+  sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/ARMPlatformStandIn.json" > "$STANDIN"
   sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/PianoA830.json" > "$A830"
   C=$D/out/k27/kext-check
   mkdir -p "$C"
@@ -54,7 +57,7 @@ for extra in spec.get('extra_vtables', []):
     print(extra['class'])
 EOF
   ); do
-    NATIVE="$A830 $C/PianoDwc3-$cls.json" "$D/tooling/kc/build-kc-k27.sh" "$KERNEL" "$C/kc-$cls.bin" > "$C/kc-$cls.out" 2>&1 || { tail -5 "$C/kc-$cls.out"; exit 1; }
+    NATIVE="$STANDIN $A830 $C/PianoDwc3-$cls.json" "$D/tooling/kc/build-kc-k27.sh" "$KERNEL" "$C/kc-$cls.bin" > "$C/kc-$cls.out" 2>&1 || { tail -5 "$C/kc-$cls.out"; exit 1; }
     line=$(grep -h "vtable check $cls vs" "$C/kc-$cls.log" "$C/kc-$cls.out" | head -1)
     rm -f "$C/kc-$cls.bin" "$C/kc-$cls.nm"
     echo "${line:-vtable check $cls: no result}"

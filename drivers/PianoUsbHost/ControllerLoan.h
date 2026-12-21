@@ -18,14 +18,14 @@ struct ControllerLoan {
   bool diagnostic=false,sawDevice=false,latched=false;
   bool canBegin() const { return !latched && (phase==LoanPhase::idle || phase==LoanPhase::device); }
   bool begin(uint64_t now,uint32_t budgetMs,bool test) {
-    if(!budgetMs || budgetMs>3600000 || !canBegin())return false;
-    diagnostic=test;deadline=now+budgetMs;sawDevice=false;latched=true;phase=LoanPhase::starting;return true;
+    if((test && !budgetMs) || budgetMs>3600000 || !canBegin())return false;
+    diagnostic=test;deadline=budgetMs ? now+budgetMs : 0;sawDevice=false;latched=true;phase=LoanPhase::starting;return true;
   }
   void started() {if(phase==LoanPhase::starting)phase=LoanPhase::host;}
   LoanEnd end(uint64_t now,bool relay,bool connected,bool hostRole,bool devicePresent,bool fault=false) {
     if(phase!=LoanPhase::starting && phase!=LoanPhase::host)return LoanEnd::none;
     if(fault)return LoanEnd::failure;
-    if(now>=deadline)return LoanEnd::timeout;
+    if(deadline && now>=deadline)return LoanEnd::timeout;
     if(!relay && !diagnostic)return LoanEnd::relay;
     if(diagnostic) {if(devicePresent)sawDevice=true;return sawDevice&&!devicePresent?LoanEnd::unplug:LoanEnd::none;}
     if(!connected)return LoanEnd::unplug;

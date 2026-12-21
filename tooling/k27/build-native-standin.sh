@@ -12,4 +12,5 @@ python3 "$D/tooling/k27/build-native-kext.py" ARMPlatformStandIn "$D/drivers/ARM
   "$D/drivers/ARMPlatformStandIn/DiagnosticDataStandIn.cpp" \
   "$D/drivers/ARMPlatformStandIn/KeyStoreStandIn.cpp" \
   "$D/drivers/ARMPlatformStandIn/SepManagerStandIn.cpp" \
+  "$D/drivers/ARMPlatformStandIn/Sm8750SmmuLock.cpp" \
   "$D/tooling/k27/NativeKextGlue.cpp" --obj "${K27_OBJ:-k27-native-obj}"

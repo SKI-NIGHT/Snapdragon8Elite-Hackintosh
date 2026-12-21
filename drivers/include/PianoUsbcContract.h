@@ -88,6 +88,10 @@ static inline int piano_usbc_observation_fresh(const PianoUsbcObservation *s, ui
 }
 void piano_usbc_observation(PianoUsbcObservation *out);
 
+/* Attach one wake callback notified (with no relay lock held) whenever USB-C observation or relay state changes.
+ * Returns 0 if attached, -1 if already claimed, -2 if wake is NULL. */
+int piano_usbc_wake_attach(void (*wake)(void *context), void *context);
+
 #ifdef __cplusplus
 }
 #endif

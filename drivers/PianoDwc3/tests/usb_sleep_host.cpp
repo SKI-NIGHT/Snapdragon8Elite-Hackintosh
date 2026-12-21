@@ -5,8 +5,13 @@
 // per register, replayed at the wake; K:7dffd78b342d's SoC reset).
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -I.. usb_sleep_host.cpp -o /tmp/usb_sleep_host && /tmp/usb_sleep_host
 #include "UsbSleep.h"
+#include "Dwc3Gadget.h"
 #include "PianoUsbHw.h"
+#include "tests/Dwc3FakeHal.h"
 #include <cstdio>
+#include <cstring>
+#include <memory>
+#include <vector>
 
 using namespace pianousb;
 static int failures;
@@ -100,10 +105,94 @@ static void testQscratch()
   CHECK(m.recorded() == UsbSleep::kRecorded && m.lost() == 2 && m.deferred() == UsbSleep::kRecorded + 2);
 }
 
+struct FakePowerHal {
+  uint32_t branch[8] = {}, gdsc[2] = {pianohw::kGdscRetainFf | pianohw::kGdscPwrOn, pianohw::kGdscRetainFf | pianohw::kGdscPwrOn};
+  uint32_t gdscCfg[2] = {pianohw::kGdscPowerUpComplete, pianohw::kGdscPowerUpComplete};
+  uint32_t tcsr2 = 1, tcsr3 = 1;
+  int failHaltIdx = -1;
+  std::vector<uint32_t> order;
+  bool swCollapseWritten = false;
+  FakePowerHal() {
+    for (unsigned i = 0; i < 8; ++i) branch[i] = pianohw::kCbcrClkEnable;
+    branch[6] |= kCbcrHwCtl;
+    branch[7] |= kCbcrHwCtl;
+  }
+  int branchIdx(uint32_t off) const {
+    for (unsigned i = 0; i < kSleepBranchCount; ++i) if (kSleepBranches[i].offset == off) return int(i);
+    return -1;
+  }
+  uint32_t gcc(uint32_t off) const {
+    if (off == pianohw::kGccUsb30Gdsc) return gdsc[0];
+    if (off == pianohw::kGccUsb3PhyGdsc) return gdsc[1];
+    if (off == pianohw::kGccUsb30Gdsc + pianohw::kGdscCfgOff) return gdscCfg[0];
+    if (off == pianohw::kGccUsb3PhyGdsc + pianohw::kGdscCfgOff) return gdscCfg[1];
+    int i = branchIdx(off);
+    return i >= 0 ? branch[i] : 0;
+  }
+  void gccWrite(uint32_t off, uint32_t v) {
+    if (off == pianohw::kGccUsb30Gdsc || off == pianohw::kGccUsb3PhyGdsc) {
+      if (v & pianohw::kGdscSwCollapse) swCollapseWritten = true;
+      int g = (off == pianohw::kGccUsb30Gdsc) ? 0 : 1;
+      gdsc[g] = v;
+      if (!(v & pianohw::kGdscSwCollapse)) { gdsc[g] |= pianohw::kGdscPwrOn; gdscCfg[g] |= pianohw::kGdscPowerUpComplete; }
+      return;
+    }
+    int i = branchIdx(off);
+    if (i < 0) return;
+    order.push_back(off);
+    branch[i] = (v & pianohw::kCbcrClkEnable) ? (v & ~pianohw::kCbcrClkOff)
+                                              : (i == failHaltIdx ? (v & ~pianohw::kCbcrClkOff) : (v | pianohw::kCbcrClkOff));
+  }
+  uint32_t tcsrUsb2() const { return tcsr2; }
+  void tcsrUsb2Write(uint32_t v) { tcsr2 = v; }
+  uint32_t tcsrUsb3() const { return tcsr3; }
+  void tcsrUsb3Write(uint32_t v) { tcsr3 = v; }
+  void udelay(unsigned) {}
+};
+
+static void testSleepPowerClocksGdsc()
+{
+  FakePowerHal ph;
+  const SleepPowerResult down = sleepPowerDown(ph);
+  CHECK(down.ok() && down.branchesGated == 8 && !down.rolledBack && !ph.swCollapseWritten);
+  CHECK((ph.gdsc[0] & pianohw::kGdscRetainFf) && (ph.gdsc[1] & pianohw::kGdscRetainFf));
+  CHECK(!(ph.tcsr2 & 1u) && !(ph.tcsr3 & 1u));
+  CHECK(ph.order.size() == 8 && ph.order[0] == pianohw::kGccUsb30Master && ph.order[7] == pianohw::kGccCfgNocUsb3Axi);
+
+  // Simulate GDSC collapse during CX off; wake must detect usb30WasCollapsed and reverse branch enable order.
+  ph.order.clear();
+  ph.gdscCfg[0] &= ~pianohw::kGdscPowerUpComplete;
+  ph.gdsc[0] &= ~pianohw::kGdscPwrOn;
+  const SleepWakeResult up = sleepPowerUp(ph);
+  CHECK(up.ok() && up.usb30WasCollapsed && up.branchesEnabled == 8 && (ph.tcsr2 & 1u) && (ph.tcsr3 & 1u));
+  CHECK(ph.order.size() == 8 && ph.order[0] == pianohw::kGccCfgNocUsb3Axi && ph.order[7] == pianohw::kGccUsb30Master);
+
+  // Branch halt failure rolls back all previously gated branches cleanly.
+  FakePowerHal bad;
+  bad.failHaltIdx = 4;   // kGccUsb3PhyAux
+  const SleepPowerResult failDown = sleepPowerDown(bad);
+  CHECK(!failDown.clocksOff && failDown.rolledBack && (bad.branch[0] & pianohw::kCbcrClkEnable) && (bad.tcsr2 & 1u));
+}
+
+static void testSleepDisconnectEndXfer()
+{
+  auto h = std::make_unique<pianousb::test::FakeHal>();
+  auto g = std::make_unique<Gadget<pianousb::test::FakeHal>>();
+  g->bind(h.get(), 2, 0x9999, 0, true);
+  CHECK(g->init() && g->run(50));
+  h->devEvent(dwc3::DEVT_CONNECT_DONE, 0);
+  CHECK(h->rd(dwc3::GEVNTCOUNT) != 0);
+  CHECK(g->sleepDisconnect());
+  CHECK(h->rd(dwc3::DEVTEN) == 0 && (h->rd(dwc3::DSTS) & dwc3::DSTS_DEVCTRLHLT) != 0 && (h->rd(dwc3::GEVNTCOUNT) & 0xffffu) == 0);
+  CHECK(g->sleepConnect() && (h->rd(dwc3::DSTS) & dwc3::DSTS_DEVCTRLHLT) == 0);
+}
+
 int main()
 {
   testOffOn();
   testQscratch();
+  testSleepPowerClocksGdsc();
+  testSleepDisconnectEndXfer();
   std::printf("usb_sleep_host: %s (%d failures)\n", failures ? "FAILED" : "ok", failures);
   return failures ? 1 : 0;
 }

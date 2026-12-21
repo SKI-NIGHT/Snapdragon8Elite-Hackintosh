@@ -93,6 +93,12 @@ inline PortView portView(const PortWitnesses &w)
 // (UCSI: the partner is a UFP, or a powered cable + UFP) and a known power direction. By default only while we source VBUS (an OTG
 // adapter, a bus-powered device: usb-host.md section 6.4); sinkHost (piano-usbhost-sinkhost=1) also while the partner powers the bus
 // (a hub or dock with PD pass-through after its data-role swap, section 6.1). The Mac is a DFP: its decision is device either way.
+// The host witness: fresh, a cable in, role host (UFP) and known power direction (vbus >= 0: either tablet OTG VBUS or a
+// self-powered PD dock). A computer/charger (DFP) stays Role::device.
+inline bool hostGate(bool fresh, const PortView &v)
+{
+  return fresh && v.known && v.connected && v.role.role == Role::host && v.vbus >= 0;
+}
 inline bool hostGate(bool fresh, const PortView &v, bool sinkHost)
 {
   if (!fresh || !v.known || !v.connected || v.role.role != Role::host) return false;

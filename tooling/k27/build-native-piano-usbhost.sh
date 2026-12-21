@@ -13,9 +13,9 @@ set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-tree.sh"; K=$PIANO_K27_TREE
 P=$D/drivers/PianoUsbHost; O=$D/out/native-kexts/PianoUsbHost
-INC=(-I "$P" -I "$D/drivers/PianoDwc3" -I "$D/drivers/PianoPower")
+INC=(-I "$P" -I "$D/drivers/PianoDwc3" -I "$D/drivers/PianoPower" -I "$D/drivers/include")
 mkdir -p "$O/host-tests"
-for t in usbhost_host xhcihost_host smmu_identity_host ucsi_host; do
+for t in usbhost_host xhcihost_host smmu_identity_host ucsi_host dram_stage1_host; do
   "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror "${INC[@]}" "$P/tests/$t.cpp" -o "$O/host-tests/$t"
   "$O/host-tests/$t" || { echo "Error: PianoUsbHost host test $t failed" >&2; exit 1; }
 done
@@ -31,4 +31,4 @@ KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 # PianoPower's USB-C relay (package/include/PianoUsbcContract.h) and port-event functions (PianoAdspContract.h) come from PianoPower
 # (listed before PianoUsbHost, named as a library by the descriptor): the KC link resolves them by name.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _piano_usbc_ \
-  --library-prefix _piano_port_ --library-prefix _piano_spmi_words | cut -c1-200 >&2
+  --library-prefix _piano_port_ --library-prefix _piano_spmi_words --library-prefix _sm8750_apps_smmu_owner | cut -c1-200 >&2

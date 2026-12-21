@@ -224,7 +224,8 @@ public:
     return !(h->rd(DSTS) & DSTS_DEVCTRLHLT);
   }
 
-  // RUN_STOP off, then wait for the halt (true when halted). Outside the device role nothing is touched (false).
+  // Stop the device controller (RUN_STOP=0) and wait for DSTS.DEVCTRLHLT while acknowledging
+  // pending events in GEVNTCOUNT per Linux drivers/usb/dwc3/gadget.c (dwc3_gadget_run_stop).
   bool halt(unsigned waitMs)
   {
     using namespace dwc3;
@@ -232,6 +233,7 @@ public:
     h->wr(DCTL, h->rd(DCTL) & ~DCTL_RUN_STOP);
     for (unsigned i = 0; i < waitMs * 10; ++i) {
       if (h->rd(DSTS) & DSTS_DEVCTRLHLT) return true;
+      drainEvents(false);
       h->udelay(100);
     }
     return (h->rd(DSTS) & DSTS_DEVCTRLHLT) != 0;
@@ -322,11 +324,31 @@ public:
   // A system sleep without a host kept (UsbSleep.h): RUN_STOP off (the host sees a detach), the endpoints and the address
   // forgotten, the counters kept. sleepConnect() after the wake: what the halt produced drained, the device side set up again,
   // RUN_STOP on (the host enumerates afresh). Together what reconnect() does, without its 300 ms wait (the sleep is the gap).
+  // Soft disconnect before suspend per Linux drivers/usb/dwc3/gadget.c
+  // (dwc3_gadget_soft_disconnect / dwc3_stop_active_transfers / dwc3_gadget_run_stop):
+  // wake PHYs, disable device events, ENDTRANSFER active transfers before clearing RUN_STOP,
+  // drain pending GEVNTCOUNT events until DSTS.DEVCTRLHLT asserts, then retire state.
   bool sleepDisconnect()
   {
+    using namespace dwc3;
     if (!deviceRole()) return false;
-    const bool halted = halt(100);
+    wakePhy();
+    h->wr(DEVTEN, 0);
+    drainEvents(false);
+    for (unsigned phys = 2; phys < kPhys; ++phys) {
+      endXfer(phys);
+      ep[phys].configured = false;
+    }
+    h->wr(DALEPENA, 3);
+    if (phase != kSetup && phase != kIdle) {
+      endXfer(0);
+      endXfer(1);
+    }
+    // Halt budget per Linux drivers/usb/dwc3/gadget.c (dwc3_gadget_run_stop).
+    bool halted = halt(250);
     busReset(false);
+    if (!halted) halted = halt(50);
+    else drainEvents(false);
     return halted;
   }
   bool sleepConnect()

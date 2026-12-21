@@ -142,7 +142,8 @@ inline bool utmiAsPipe(const Core &k)
 // ------------------------------------------------------------------------------------------------------------------ xHCI
 struct Protocol {
   uint8_t major = 0, minor = 0, portOffset = 0, portCount = 0;
-  uint32_t name = 0;   // "USB " = 0x20425355
+  uint32_t name = 0;     // "USB " = 0x20425355
+  uint32_t ports = 0;    // dword 2 whole: the port offset and count, protocol bits 27:16 (USB 2: HLC, BLC), PSIC 31:28
 };
 struct Xhci {
   bool caps = false, sane = false, walked = false;
@@ -224,6 +225,7 @@ template <class Load> Xhci surveyXhci(const Clocks &c, const Core &k, unsigned l
       p.major = uint8_t(head >> 24);
       p.name = load(kXhci + at + 4);
       const uint32_t ports = load(kXhci + at + 8);
+      p.ports = ports;
       p.portOffset = uint8_t(ports & 0xffu);
       p.portCount = uint8_t((ports >> 8) & 0xffu);
     }

@@ -76,6 +76,11 @@ inline bool needsGctlSoftReset(uint32_t gsnpsid, uint32_t gversion)
   const uint32_t ip = gsnpsid >> 16;
   return ip == kIpDwc3 || (ip == kIpDwc31 && gversion < kDwc31Version190a);
 }
+// GCTL.DSBLCLKGTNG while the core is a host: Linux's rule for DWC_usb31 2.00a (STAR 4846132, UsbHostHw.h).
+inline bool needsClockGatingOff(uint32_t gsnpsid, uint32_t gversion)
+{
+  return gsnpsid >> 16 == kIpDwc31 && gversion == kDwc31Version200a;
+}
 inline bool knownIp(uint32_t gsnpsid)
 {
   const uint32_t ip = gsnpsid >> 16;
@@ -83,7 +88,7 @@ inline bool knownIp(uint32_t gsnpsid)
 }
 
 struct CoreWords {
-  uint32_t gctl = 0, gsts = 0, guctl = 0, gusb2 = 0, gusb3 = 0, gevntsiz = 0, dctl = 0, dsts = 0, qsGeneral = 0, qsHs = 0, qsSs = 0;
+  uint32_t gctl = 0, gsts = 0, guctl = 0, guctl1 = 0, gusb2 = 0, gusb3 = 0, gevntsiz = 0, dctl = 0, dsts = 0, qsGeneral = 0, qsHs = 0, qsSs = 0;
 };
 template <class Hal> CoreWords readCoreWords(Hal &h)
 {
@@ -92,6 +97,7 @@ template <class Hal> CoreWords readCoreWords(Hal &h)
   w.gctl = h.rd(kDwc3 + kGctl);
   w.gsts = h.rd(kDwc3 + kGsts);
   w.guctl = h.rd(kDwc3 + kGuctl);
+  w.guctl1 = h.rd(kDwc3 + kGuctl1);
   w.gusb2 = h.rd(kDwc3 + kGusb2PhyCfg);
   w.gusb3 = h.rd(kDwc3 + kGusb3PipeCtl);
   w.gevntsiz = h.rd(kDwc3 + kGevntSiz);
@@ -109,7 +115,7 @@ struct SwitchResult {
   const char *why = "";
   uint32_t gsnpsid = 0, gversion = 0;
   CoreWords found, now;
-  bool wasRunning = false, devHalted = false, csftrst = false, gctlReset = false, hostMode = false;
+  bool wasRunning = false, devHalted = false, csftrst = false, gctlReset = false, hostMode = false, clockGatingOff = false;
   bool ssOverrideCleared = false, hsOverrideCleared = false, utmiSelected = false, utmiPartial = false;
   uint32_t haltUs = 0, csftrstUs = 0, curmodUs = 0;
   unsigned stores = 0, glueStores = 0;
@@ -217,8 +223,11 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, const HostPolicy &policy)
   }
   wr(kGusb2PhyCfg, rd(kGusb2PhyCfg) & ~(kGusb2PhySusphy | kGusb2PhyEnblslpm));
   wr(kGusb3PipeCtl, rd(kGusb3PipeCtl) & ~kGusb3PipeSusphy);
-  wr(kGctl, (rd(kGctl) & ~kGctlPrtcapMask) | kPrtcapHost << kGctlPrtcapShift);
+  const uint32_t gating = needsClockGatingOff(r.gsnpsid, r.gversion) ? kGctlDsblClkGtng : 0;
+  r.clockGatingOff = gating && !(rd(kGctl) & kGctlDsblClkGtng);
+  wr(kGctl, (rd(kGctl) & ~kGctlPrtcapMask) | kPrtcapHost << kGctlPrtcapShift | gating);
   if (policy.autoRetry) wr(kGuctl, rd(kGuctl) | kGuctlHstInAutoRetry);
+  wr(kGuctl1, rd(kGuctl1) | kGuctl1ResumeOpmodeHsHost);
   r.hostMode = waitBits(h, kDwc3 + kGsts, kGstsCurmodMask, 1, 10000, 100, &r.curmodUs);
   r.now = readCoreWords(h);
   if (prtcap(r.now.gctl) != kPrtcapHost) {
@@ -275,6 +284,8 @@ template <class Hal> BackResult backToDevice(Hal &h, const SwitchResult &sw, con
   wr(kGusb2PhyCfg, sw.found.gusb2);
   wr(kGusb3PipeCtl, sw.found.gusb3);
   wr(kGuctl, sw.found.guctl);
+  wr(kGuctl1, sw.found.guctl1);
+  if (sw.clockGatingOff) wr(kGctl, rd(kGctl) & ~kGctlDsblClkGtng);
   if (prtcap(rd(kGctl)) != kPrtcapDevice || !waitBits(h, kDwc3 + kGsts, kGstsCurmodMask, 0, 10000, 100, nullptr)) {
     b.why = "GCTL.PRTCAPDIR or GSTS.CURMOD does not read the device role";
     b.now = readCoreWords(h);

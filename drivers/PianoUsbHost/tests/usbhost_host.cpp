@@ -61,7 +61,7 @@ struct Soc {
     regs[x + 0x18] = 0x440;
     regs[x + 0x880] = 0x02000402;   // protocol 2.0, next 4 dwords
     regs[x + 0x884] = 0x20425355;
-    regs[x + 0x888] = 0x00000101;   // ports 1..1
+    regs[x + 0x888] = 0x00180101;   // ports 1..1, hardware LPM (HLC) and BESL LPM (BLC)
     regs[x + 0x890] = 0x03100402;   // protocol 3.1, next 4 dwords
     regs[x + 0x894] = 0x20425355;
     regs[x + 0x898] = 0x00000102;   // port 2
@@ -181,6 +181,8 @@ static void testXhci()
   CHECK(x.protocols[0].major == 2 && x.protocols[0].minor == 0 && x.protocols[0].portOffset == 1 && x.protocols[0].portCount == 1);
   CHECK(x.protocols[1].major == 3 && x.protocols[1].minor == 0x10 && x.protocols[1].portOffset == 2);
   CHECK(x.protocols[0].name == 0x20425355);
+  CHECK(x.protocols[0].ports == 0x00180101 && (x.protocols[0].ports & kProtoHlc) && (x.protocols[0].ports & kProtoBlc) &&
+        x.protocols[1].ports == 0x00000102);
   CHECK(x.portCount == 2);
   CHECK((x.portsc[0] & kPortCcs) && (x.portsc[0] & kPortPed) && portSpeed(x.portsc[0]) == 3);
   CHECK(std::strcmp(speedName(portSpeed(x.portsc[0])), "high") == 0);
