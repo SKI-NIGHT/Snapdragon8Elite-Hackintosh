@@ -1,0 +1,45 @@
+Fix(iokit): walk provider chain in IOPlatformExpert::PMRegisterDevice to build real PM parent-child hierarchy
+
+Vanilla IOPlatformExpert::PMRegisterDevice(theNub, theDevice) ignores theNub and
+unconditionally attaches every caller directly to IOPMrootDomain (root->addPowerChild).
+On platforms whose IOPlatformExpert subclass (ArmDTPlatform) does not override
+PMRegisterDevice, Apple's USB Host stack loses its entire power hierarchy:
+  - AppleUSB20XHCIPort attaches to IOPMrootDomain instead of PianoXhciHost;
+  - IOUSBHostDevice attaches to IOPMrootDomain instead of AppleUSB20XHCIPort;
+  - AppleUSB20XHCIPort therefore has 0 power children, so the instant
+    AppleUSBHostPort::reset_block_invoke releases its temporary override right
+    after setAddress succeeds, AppleUSB20XHCIPort immediately suspends Port 1
+    into U3 (PORTSC 0x0e000e63) ~27 ms before IOUSBHostDevice::start_block_invoke
+    issues GET_DESCRIPTOR, causing every enumeration transfer to time out (5000 ms).
+
+Match AppleARMPE::PMRegisterDevice behavior: walk theNub -> getProvider() until
+finding the nearest ancestor already in gIOPowerPlane (guarding against self-cycles),
+falling back to IOPMrootDomain when no provider is in gIOPowerPlane (preserving
+exact existing behavior for all DT nub drivers such as NativeGopDisplay and
+PianoPowerContract consumers).
+
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -554,7 +554,20 @@
+ void
+ IOPlatformExpert::PMRegisterDevice(IOService * theNub, IOService * theDevice)
+ {
+-	root->addPowerChild( theDevice );
++	IOService * parent = theNub;
++
++	while (parent != NULL) {
++		if ((parent != theDevice) && parent->inPlane(gIOPowerPlane)) {
++			break;
++		}
++		parent = parent->getProvider();
++	}
++
++	if (parent == NULL) {
++		parent = root;
++	}
++
++	parent->addPowerChild( theDevice );
+ }
+ 
+ //*********************************************************************************
