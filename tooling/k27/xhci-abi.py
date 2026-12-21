@@ -217,6 +217,93 @@ def kc_instance_size(kc, cls='AppleUSBXHCI', fileset='com.apple.driver.usb.Apple
     raise Refused(f'{kc}: the {cls} metaclass constructor passes no literal size')
 
 
+
+IR_ADD_TD = '__ZN19AppleUSBXHCIRequest5addTDEP14AppleUSBXHCITDjjj'
+IR_REQUEST_VTABLE = '__ZTV19AppleUSBXHCIRequest'
+
+
+def _movz_w(word):
+    return word & 0xff800000 == 0x52800000
+
+
+def _ir_field(word):
+    """The interrupter a 32-bit instruction puts in bits 31:22, or None."""
+    if word & 0xdfe00000 == 0x52a00000:
+        return {0x40: 1, 0x80: 2}.get((word >> 5) & 0xffff)
+    if word & 0xffc0fc00 == 0x32000000:
+        return {10: 1, 9: 2}.get((word >> 16) & 0x3f)
+    return None
+
+
+def _ir0(word):
+    if word & 0xff000000 == 0x32000000:
+        return 0x2a0003e0 | (word >> 5 & 31) << 16 | (word & 31)
+    return word & ~(0xffff << 5)
+
+
+def ir_sites(collection, functions):
+    entry = collection.macho('com.apple.driver.usb.AppleUSBXHCI')
+    code = next(s for s in entry['segments'] if s['name'] == '__TEXT_EXEC')
+    symbols = {n: v for n, _k, _s, _d, v in collection.symbols(entry) if v}
+    starts = sorted({v for v in symbols.values() if code['va'] <= v < code['va'] + code['size']} | {code['va'] + code['size']})
+    fixups = {site: (target, diversity) for site, _raw, target, _a, diversity, _ad, _k in collection.chained_sites()}
+    point = symbols[IR_REQUEST_VTABLE] + 16
+    slot = next(i for i in range(512) if fixups.get(point + 8 * i, (0,))[0] == symbols[IR_ADD_TD])
+    add_td_call = 0xf2e00010 | fixups[point + 8 * slot][1] << 5
+    add_td_slot = 0xd2800011 | (8 * slot) << 5
+    found = {}
+    for name in functions:
+        start = symbols.get(name)
+        if start is None:
+            raise Refused(f'AppleUSBXHCI has no {name}')
+        end = starts[starts.index(start) + 1]
+        at = collection.file_offset(start, end - start)
+        words = struct.unpack_from(f'<{(end - start) // 4}I', collection.data, at)
+        sites = [(start + 4 * i, 'trb', w) for i, w in enumerate(words) if _ir_field(w)]
+        for i, w in enumerate(words):
+            if w != add_td_call:
+                continue
+            before = words[max(0, i - 10):i]
+            args = [i - len(before) + j for j, b in enumerate(before) if _movz_w(b) and b & 31 == 3 and (b >> 21) & 3 == 0]
+            if add_td_slot not in before or len(args) != 1 or (words[args[0]] >> 5) & 0xffff not in (1, 2):
+                raise Refused(f'{name}+{4 * i:#x}: an addTD call without one literal interrupter argument')
+            sites.append((start + 4 * args[0], 'addTD', words[args[0]]))
+        found[name] = [(va, va - start, kind, w, _ir0(w)) for va, kind, w in sorted(sites)]
+    return found
+
+
+def route_ir0(abi, source, output):
+    """Copy the pinned collection with every literal interrupter of AppleUSBXHCI's requests set to 0."""
+    data = bytearray(Path(source).read_bytes())
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != abi['provenance']['kernelcache_sha256']:
+        raise Refused(f'{source}: sha256 {digest}, not the pinned collection')
+    sys.path.insert(0, str(k27_tree() / 'scripts'))
+    import fileset_kc
+    collection = fileset_kc.Kernelcache(bytes(data))
+    want = abi.get('interrupter_routing')
+    if not want or 'sites' not in want or 'text_sha256' not in want:
+        raise Refused('ABI file has no interrupter_routing table; regenerate it with gen-xhci-abi.py')
+    found = ir_sites(collection, want['sites'])
+    for name, sites in found.items():
+        counts = {kind: sum(1 for site in sites if site[2] == kind) for kind in ('trb', 'addTD')}
+        if counts != want['sites'][name]:
+            raise Refused(f'{name}: {counts} literal interrupters, expected {want["sites"][name]}')
+        for va, offset, kind, old, new in sites:
+            at = collection.file_offset(va, 4)
+            if struct.unpack_from('<I', data, at)[0] != old:
+                raise Refused(f'{va:#x}: not the instruction read')
+            struct.pack_into('<I', data, at, new)
+            print(f'  {va:#x} {name}+{offset:#x} {kind}: {old:08x} -> {new:08x}')
+    code = next(s for s in collection.macho('com.apple.driver.usb.AppleUSBXHCI')['segments'] if s['name'] == '__TEXT_EXEC')
+    at = collection.file_offset(code['va'], code['size'])
+    text = hashlib.sha256(data[at:at + code['size']]).hexdigest()
+    if text != want['text_sha256']:
+        raise Refused(f'AppleUSBXHCI __TEXT_EXEC routed hash {text} != {want["text_sha256"]}')
+    Path(output).write_bytes(data)
+    return sum(len(s) for s in found.values())
+
+
 def check_kc(abi, kc, abi_path=DEFAULT_ABI):
     """The collection must be the one the data file was made from: same SHA-256, same vtable, same instance size."""
     digest = hashlib.sha256(Path(kc).read_bytes()).hexdigest()
@@ -616,7 +703,7 @@ def k27_tree():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=('header', 'thunks', 'check-kc', 'check-object', 'check-imports', 'self-test', 'show'))
+    parser.add_argument('command', choices=('header', 'thunks', 'check-kc', 'check-object', 'check-imports', 'route-ir0', 'self-test', 'show'))
     parser.add_argument('path', nargs='?')
     parser.add_argument('--objects', type=Path, nargs='*', default=(), help='check-imports: the kext\'s objects')
     parser.add_argument('--descriptor', type=Path, help='check-imports: tooling/k27/kext/PianoXhciHost.json (its libraries)')
@@ -649,6 +736,11 @@ def main():
                 sys.exit('check-imports needs KC.bin --objects OBJ... --descriptor KEXT.json')
             libraries = [lib for lib in json.loads(args.descriptor.read_text())['libraries'] if not lib.startswith('com.apple.kpi.')]
             print(f'xHCI ABI: {Path(args.path).name}: {check_imports(abi, args.path, args.objects, libraries)}')
+        elif args.command == 'route-ir0':
+            if not args.path or not args.out:
+                sys.exit('route-ir0 needs KC.bin --out OUT.bin')
+            n = route_ir0(abi, args.path, args.out)
+            print(f'route-ir0: {n} sites routed to interrupter 0 -> {args.out}')
         elif args.command == 'self-test':
             print(self_test(abi))
         else:

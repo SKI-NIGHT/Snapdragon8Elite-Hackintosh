@@ -26,7 +26,10 @@
       "IOClass": "PianoXhciHost",
       "IOProviderClass": "PianoUsbHostNub",
       "IONameMatch": "usb-host0",
-      "IOProbeScore": 1000
+      "IOProbeScore": 1000,
+      "UsbHostControllerUSB2LPMPolicy": 0,
+      "UsbHostControllerUSB3LPMPolicy": 0,
+      "UsbHostControllerUSB4LPMPolicy": 0
     }
   },
   "vtable": {

@@ -2219,11 +2219,12 @@ void handoffSet(uint32_t state)
 }
 uint32_t handoffTake() { return __atomic_exchange_n(&gHandoffAsk, uint32_t(kAskState), __ATOMIC_ACQ_REL); }
 
-// The repeater's tuning while the controller is lent: piano's verified PMIH010x host table ({0x51=0x0f, 0x54=0x01, 0x56=0x03,
-// 0x57=0x05}, matching UsbHostHw.h). The device role keeps what it found (the firmware's or UsbCold.h's bytes), so the release
-// saves those bytes before writing host tuning and the reclaim restores them.
+// The repeater's tuning while the controller is lent: mainline Linux sm8750-xiaomi-piano.dts
+// (Project-SunUEFI 0340-EXTERNAL-arm64-dts-sm8750-piano.patch: amplitude 0x51=0x0a, squelch 0x54=0x04 (-2000 bp),
+// pre-emphasis 0x57=0x03; leave 0x56 USB2_EQU untouched). Previously 0x51=0x0f / 0x54=0x01 (-5000 bp) / 0x57=0x05
+// caused High-Speed Address Device Transaction Errors (code 4) on piano. Set piano-usb-rep-tune=0 to keep factory tuning.
 struct HostRepReg { uint8_t reg, value; };
-constexpr HostRepReg kHostRepTune[] = {{0x51, 0x0f}, {0x54, 0x01}, {0x56, 0x03}, {0x57, 0x05}};
+constexpr HostRepReg kHostRepTune[] = {{0x51, 0x0a}, {0x54, 0x04}, {0x57, 0x03}};
 constexpr unsigned kHostRepTuneCount = sizeof kHostRepTune / sizeof kHostRepTune[0];
 uint8_t gRptFound[kHostRepTuneCount];
 bool gRptSaved;
@@ -2231,6 +2232,19 @@ bool gRptSaved;
 bool repeaterTuning(bool host)
 {
   using namespace pianohw;
+  if (!bootArg("piano-usb-rep-tune", 1)) {
+    if (host) {
+      uint8_t r51 = 0xff, r54 = 0xff, r56 = 0xff, r57 = 0xff, st = 0xff;
+      (void)coldSpmiRead(kRepeaterPpid, 0x51, &r51);
+      (void)coldSpmiRead(kRepeaterPpid, 0x54, &r54);
+      (void)coldSpmiRead(kRepeaterPpid, 0x56, &r56);
+      (void)coldSpmiRead(kRepeaterPpid, 0x57, &r57);
+      (void)coldSpmiRead(kRepeaterPpid, kRepeaterStatus, &st);
+      note("hand-off: eUSB2 repeater tuning kept untouched (piano-usb-rep-tune=0): 51:%02x 54:%02x 56:%02x 57:%02x, status %02x",
+           r51, r54, r56, r57, st);
+    }
+    return true;
+  }
   int r = 0;
   if (host) {
     gRptSaved = true;
