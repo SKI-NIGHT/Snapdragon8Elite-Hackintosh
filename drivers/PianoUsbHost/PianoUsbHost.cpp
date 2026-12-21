@@ -98,7 +98,7 @@ namespace {
 
 struct Args {
   uint32_t level, delay, xhci, qmp, spmi, watch, period;
-  uint32_t diagnosticSeconds, back, csr, utmi, reset, smmu, slots, attach, irq, probe, a2;
+  uint32_t diagnosticSeconds, back, csr, utmi, qmpOrient, reset, smmu, slots, attach, irq, probe, a2;
   uint32_t handoff, debounce, uor;
   uint32_t sinkHost;                                                  // 1 (default): allow PD docks when sinking VBUS
 };
@@ -131,6 +131,7 @@ void readArgs()
   gArgs.csr = bootArg("piano-usbhost-csr", 2);
   if (gArgs.csr > 2) gArgs.csr = 2;
   gArgs.utmi = bootArg("piano-usbhost-utmi", 1) != 0;
+  gArgs.qmpOrient = bootArg("piano-usbhost-qmp-orient", 1) != 0;
   gArgs.reset = bootArg("piano-usbhost-reset", 0) != 0;
   gArgs.smmu = bootArg("piano-usbhost-smmu", gArgs.level == 6 ? 2 : 1);
   if (gArgs.smmu > 2) gArgs.smmu = 2;
@@ -207,7 +208,7 @@ struct Page {
   IOMemoryMap *map;
   uintptr_t va;
 };
-constexpr unsigned kMaxPages = 32;
+constexpr unsigned kMaxPages = 64;
 Page gPages[kMaxPages];
 unsigned gPageCount, gMapFailures;
 uint64_t gLoads, gStores;
@@ -619,11 +620,33 @@ bool smmuSetup(uint32_t mode)
 }
 
 // ------------------------------------------------------------------------------------------------- levels 5 and 6: the steps
+QmpUsb3Snapshot gQmpSnap;
+
+void captureQmpSnapshotOnce()
+{
+  if (gQmpSnap.valid || !gArgs.qmp) return;
+  const Clocks c = surveyClocks(load);
+  const Qmp q = surveyQmp(c, true, load);
+  if (c.phyOn && (c.pipe & 1u) && (c.clkrefUsb3 & 1u) && q.read && (q.phyMode & kPhyModeUsb3) && !(q.pcsStatus1 & kPcsPhyStatus)) {
+    gQmpSnap.capture(load);
+    note("qmp: captured live UEFI USB3 snapshot (valid %u nonZero %u/166 serdes0 %02x txa84 %02x rxa15c %02x pcsC4 %02x)",
+         unsigned(gQmpSnap.valid), gQmpSnap.nonZero, gQmpSnap.serdes[0], gQmpSnap.txa[4], gQmpSnap.rxa[24], gQmpSnap.pcs[0]);
+  }
+}
+
+bool qmpPipeReady(Qmp *outQmp = nullptr)
+{
+  const Clocks c = surveyClocks(load);
+  const Qmp q = surveyQmp(c, gArgs.qmp != 0, load);
+  if (outQmp) *outQmp = q;
+  return c.phyOn && (c.pipe & 1u) && (c.clkrefUsb3 & 1u) && q.read && (q.phyMode & kPhyModeUsb3) && !(q.pcsStatus1 & kPcsPhyStatus);
+}
+
 HostPolicy policy()
 {
   HostPolicy p;
   p.coreSoftReset = gArgs.csr;
-  p.utmiAsPipe = gArgs.utmi != 0;
+  p.utmiAsPipe = gArgs.utmi != 0 || !qmpPipeReady();
   return p;
 }
 
@@ -633,8 +656,32 @@ bool hostSwitchLogged(SwitchResult &sw)
     stage(-10, "host switch refused without a live deadline");
     return false;
   }
-  stage(10, "host switch: the device controller stopped, the glue (override off, UTMI as PIPE), soft reset, PRTCAPDIR host");
-  sw = hostSwitch(gHal, policy());
+  if (!gArgs.utmi && gArgs.qmpOrient && gArgs.qmp) {
+    const Clocks cOrient = surveyClocks(load);
+    if (cOrient.phyOn && (cOrient.pipe & 1u) && (cOrient.clkrefUsb3 & 1u)) {
+      const bool wantReverse = (load(tlmmIo(kGpioOrientation)) & 1u) != 0;
+      captureQmpSnapshotOnce();
+      const QmpOrientResult qr = qmpSwitchOrientation(gHal, wantReverse, gQmpSnap.valid ? &gQmpSnap : nullptr, true);
+      if (qr.switched || !qr.ok) {
+        note("host switch: QMP orientation %s (%s): typec %02x->%02x mode %02x->%02x pcsStatus1 %02x wait %u us serdes0 %02x->%02x snap %u/%u bcr %u stores %u (%s)",
+             wantReverse ? "reverse" : "normal", qr.ok ? "READY" : qr.skippedDp ? "SKIPPED-DP" : "FAILED",
+             qr.beforeTypec, qr.afterTypec, qr.beforeMode, qr.afterMode, qr.pcsStatus1, qr.waitUs,
+             qr.serdesBefore, qr.serdesAfter, unsigned(qr.restoredSnap), gQmpSnap.nonZero, unsigned(qr.usedBcr), qr.stores, qr.why);
+      }
+    }
+  }
+  Qmp qBefore;
+  const bool qmpOk = !gArgs.utmi && qmpPipeReady(&qBefore);
+  HostPolicy hp = policy();
+  hp.utmiAsPipe = !qmpOk;
+  stage(10, qmpOk ? "host switch: device stopped, glue (override off, QMP USB3 PIPE), soft reset, PRTCAPDIR host"
+                  : "host switch: the device controller stopped, the glue (override off, UTMI as PIPE), soft reset, PRTCAPDIR host");
+  sw = hostSwitch(gHal, hp);
+  if (!gArgs.utmi) {
+    note("host switch: USB3 QMP PIPE %s (qmpReady %u mode %08x typec %08x pcsStatus1 %08x pipeSel %u fallback %u)",
+         sw.pipeSelected ? "ACTIVE" : sw.pipeFallback ? "FALLBACK-TO-UTMI" : qmpOk ? "KEPT" : "SKIPPED-NOT-READY",
+         unsigned(qmpOk), qBefore.phyMode, qBefore.typec, qBefore.pcsStatus1, unsigned(sw.pipeSelected), unsigned(sw.pipeFallback));
+  }
   const CoreWords &f = sw.found, &n = sw.now;
   note("host switch: %s GSNPSID %08x GVERSION %08x; found GCTL %08x (PRTCAPDIR %u) DCTL %08x (run/stop %u, halted %u in %u us) GEVNTSIZ "
        "%08x, override %u of 3, UTMI as PIPE %u; DCTL.CSFTRST %s in %u us, GCTL soft reset %s",
@@ -2305,6 +2352,7 @@ void PianoUsbHost::run()
 
   stage(5, "QMP combo PHY: the Type-C mux and PCS words (only if powered and clocked)");
   Qmp q = surveyQmp(c, gArgs.qmp != 0, load);
+  if (!gArgs.utmi && gArgs.qmpOrient) captureQmpSnapshotOnce();
   reportQmp(q, c);
 
   const Orientation o = orientation(v, p, q);

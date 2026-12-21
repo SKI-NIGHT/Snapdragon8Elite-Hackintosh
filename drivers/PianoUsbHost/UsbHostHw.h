@@ -73,7 +73,7 @@ constexpr uint32_t kGevntSizIntMask = 1u << 31;
 constexpr uint32_t kGuctlHstInAutoRetry = 1u << 14;
 // GUCTL1.RESUME_OPMODE_HS_HOST (bit 10): the host keeps high-speed terminations through a resume, or the first packets after
 // it can be sent with a bad CRC (LNX dwc3 core.c, snps,resume-hs-terminations, which sm8750.dtsi sets). Host role only.
-constexpr uint32_t kGuctl1 = 0xc11c, kGuctl1ResumeOpmodeHsHost = 1u << 10;
+constexpr uint32_t kGuctl1 = 0xc11c, kGuctl1ResumeOpmodeHsHost = 1u << 10, kGuctl1ParkmodeDisableSs = 1u << 17;
 // GCTL.DSBLCLKGTNG (kGctlDsblClkGtng) while in host mode on DWC_usb31 2.00a, this SoC's core (Synopsys STAR 4846132).
 constexpr uint32_t kDwc31Version190a = 0x3139302a, kDwc31Version200a = 0x3230302a;
 constexpr uint32_t kIpDwc3 = 0x5533, kIpDwc31 = 0x3331, kIpDwc32 = 0x3332;   // GSNPSID[31:16]
@@ -125,6 +125,9 @@ constexpr uint32_t kDpComPhyMode = 0x00, kDpComSwReset = 0x04, kDpComPowerDown =
 constexpr uint32_t kPhyModeUsb3 = 1u << 0, kPhyModeDp = 1u << 1;            // 1 USB3 only, 2 DP only (4 lanes), 3 USB3 + DP 2 lanes
 constexpr uint32_t kTypecPortSelectVal = 1u << 0, kTypecPortSelectMux = 1u << 1, kTypecInvertCc = 1u << 2;   // VAL 1 = reverse
 constexpr uint32_t kPcs = 0x1e00, kPcsSwReset = 0x00, kPcsStatus1 = 0x14, kPcsPowerDown = 0x40, kPcsStart = 0x44;
+constexpr uint32_t kQmpUsb3Serdes = 0x1000, kQmpTxA = 0x1400, kQmpRxA = 0x1600, kQmpTxB = 0x1800, kQmpRxB = 0x1a00,
+                   kQmpPcsUsb = 0x2100;
+constexpr uint32_t kGccUsb3PhyPrimBcr = 0x50000, kGccUsb3DpPhyPrimBcr = 0x50008;
 constexpr uint32_t kPcsPhyStatus = 1u << 6;                                 // PCS_STATUS1 bit 6: the PHY is not (yet) ready
 constexpr uint32_t kDpPhy = 0x3c00, kDpPhyPdCtl = 0x18, kDpPhyMode = 0x1c;   // DP_PHY_MODE 0x5c normal, 0x4c reverse (LNX)
 
