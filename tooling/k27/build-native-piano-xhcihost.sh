@@ -24,12 +24,15 @@
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 P=$D/drivers/PianoXhciHost; O=$D/out/native-kexts/PianoXhciHost
+. "$D/tooling/k27/k27-tree.sh"
 KC=${KC_BASE:-$D/out/inputs/k273/kc/kc273-mac17j.bin}
+ABI_OUT="$D/data/usb-xhci/abi-26C5035r-mac17j.json"
 mkdir -p "$O/host-tests"
-python3 "$D/tooling/k27/xhci-abi.py" self-test
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/reg64_host.cpp" -o "$O/host-tests/reg64_host"
 "$O/host-tests/reg64_host" || { echo "Error: PianoXhciHost host test reg64_host failed" >&2; exit 1; }
 [ -f "$KC" ] || { echo "Error: no Apple collection at $KC (KC_BASE): the A2 ABI gate needs the collection it is pinned to" >&2; exit 1; }
+python3 "$D/tooling/k27/gen-xhci-abi.py" --kc "$KC" --k27-tree "$PIANO_K27_TREE" --out "$ABI_OUT"
+python3 "$D/tooling/k27/xhci-abi.py" self-test
 python3 "$D/tooling/k27/xhci-abi.py" check-kc "$KC"
 python3 "$D/tooling/k27/xhci-abi.py" header --out "$O"
 python3 "$D/tooling/k27/build-native-kext.py" PianoXhciHost "$P/PianoXhciHost.cpp" -I "$P" -I "$O" --obj "${K27_OBJ:-k27-native-obj}"

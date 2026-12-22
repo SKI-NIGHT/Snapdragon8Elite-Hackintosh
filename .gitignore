@@ -69,3 +69,5 @@ Thumbs.db
 refs/*
 !refs/INDEX.md
 reviews/test-evidence/
+# Generated locally by tooling/k27/gen-xhci-abi.py from user-supplied KC_BASE
+data/usb-xhci/abi-26C5035r-mac17j.json

@@ -92,7 +92,11 @@ class EcosystemK27ArgsAndProfile(unittest.TestCase):
     def test_profile_carries_the_ecosystem_keys(self):
         args = self.profile_values['args']
         for token in ('piano-wifi-awdl=1', 'piano-wifi-en0=1', 'piano-wifi-en0-name=0',
-                      'piano-bt=5', 'piano-aks-ui=1', 'piano-dpu-modes=120'):
+                      'piano-bt=5', 'piano-aks-ui=1', 'piano-dpu-modes=120',
+                      'piano-usb-irq=1', 'piano-usb-handoff=1', 'piano-usb-smmu=2',
+                      'piano-usbhost=4', 'piano-usbhost-handoff=6', 'piano-usbhost-a2=1',
+                      'piano-usbhost-smmu=2', 'piano-usbhost-back=0', 'piano-usbhost-utmi=0',
+                      'piano-usbhost-sinkhost=1', 'piano-power-own-bus=1'):
             self.assertIn(token, args)
         for token in args:
             self.assertNotIn('com.apple.identityservicesd', token)
@@ -250,7 +254,8 @@ class SeedScriptEcosystem(unittest.TestCase):
         self.assertIsNotNone(match)
         block = match.group(1)
         for job in ('com.apple.fairplayd', 'com.apple.identityservicesd',
-                    'com.apple.bluetoothd', 'com.apple.sharingd'):
+                    'com.apple.bluetoothd', 'com.apple.sharingd',
+                    'com.apple.filesystems.fskitd'):
             self.assertNotIn(job, block)
 
     def test_seed_deploys_the_airdrop_line(self):
@@ -343,6 +348,19 @@ class DocsTruth(unittest.TestCase):
                        '--fix-wifi-en0'):
             self.assertIn(needle, text)
 
+
+
+class UsbHostDefaultBuildWiring(unittest.TestCase):
+    def test_k273_image_defaults_to_usbhost_a2_and_routes_ir0(self):
+        k273_img = (ROOT / 'tooling/k273/build-k273-image.sh').read_text()
+        self.assertIn('PIANO_KEXT_PROFILE=${PIANO_KEXT_PROFILE:-usbhost-a2}', k273_img)
+        native_img = (ROOT / 'tooling/k27/build-native-image.sh').read_text()
+        self.assertIn("''|none) ;;", native_img)
+        self.assertIn('xhci-abi.py" route-ir0', native_img)
+        self.assertIn('gen-xhci-abi.py', native_img)
+        xhci_sh = (ROOT / 'tooling/k27/build-native-piano-xhcihost.sh').read_text()
+        self.assertIn('gen-xhci-abi.py', xhci_sh)
+        self.assertTrue((ROOT / 'tooling/k27/gen-xhci-abi.py').is_file())
 
 if __name__ == '__main__':
     unittest.main()

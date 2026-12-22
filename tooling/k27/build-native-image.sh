@@ -32,9 +32,9 @@ BASE_TRUST=${PIANO_BASE_TRUST:-out/inputs/kernel.macho.trustcache}
 # (IOUSBMassStorageDriver + the SCSI/storage families) and USB-Ethernet class drivers, their boot personalities behind the gate resource
 # PianoUsbHostStack, which only PianoUsbHost's handoff 6 publishes: inert without piano-usbhost=4 piano-usbhost-handoff=6.
 case ${PIANO_KEXT_PROFILE:-} in
-  '') ;;
+  ''|none) ;;
   usbhost-a2) PIANO_USBHOST_A2=1; PIANO_USBHOST_STACK_DROP=; echo "PIANO_KEXT_PROFILE=usbhost-a2: the A2 USB host stack on the whole list" >&2 ;;
-  *) echo "PIANO_KEXT_PROFILE=$PIANO_KEXT_PROFILE: unknown (usbhost-a2, or unset)" >&2; exit 1 ;;
+  *) echo "PIANO_KEXT_PROFILE=$PIANO_KEXT_PROFILE: unknown (usbhost-a2, none, or unset)" >&2; exit 1 ;;
 esac
 # PIANO_PROFILE: the public boot profile TOML (build-ram-images.py --profile, read from the
 # environment). Validate it here so a bad path fails before the kext chain, not inside the
@@ -235,7 +235,17 @@ if p.is_file():
     p.write_text(json.dumps(d, indent=2) + '\n')
 PY
 fi
-NATIVE='' tooling/kc/build-kc-k27.sh "${K27_KERNEL:-$K/out/k27/kernel-k27-${K27_TREE_TOP:-0066}-native.macho}" out/k27/kc-k27-native.bin \
+LINK_KC_BASE=${KC_BASE:-}
+if [ "${PIANO_USBHOST_A2:-0}" = 1 ]; then
+  IR0_SRC=${KC_BASE:-$D/out/inputs/k273/kc/kc273-mac17j.bin}
+  if [ -f "$IR0_SRC" ]; then
+    IR0_OUT="$D/out/k27/kc-base-ir0.bin"
+    python3 "$D/tooling/k27/gen-xhci-abi.py" --kc "$IR0_SRC" --k27-tree "$K" --out "$D/data/usb-xhci/abi-26C5035r-mac17j.json"
+    python3 "$D/tooling/k27/xhci-abi.py" route-ir0 "$IR0_SRC" --out "$IR0_OUT" > out/k27/xhci-route-ir0.log 2>&1 || { tail -10 out/k27/xhci-route-ir0.log >&2; exit 1; }
+    LINK_KC_BASE="$IR0_OUT"
+  fi
+fi
+KC_BASE="$LINK_KC_BASE" NATIVE='' tooling/kc/build-kc-k27.sh "${K27_KERNEL:-$K/out/k27/kernel-k27-${K27_TREE_TOP:-0066}-native.macho}" out/k27/kc-k27-native.bin \
   ${DESCRIPTORS[@]+"${DESCRIPTORS[@]}"} ${EXTRA_NATIVE[@]+"${EXTRA_NATIVE[@]}"} > out/k27/build-kc.log 2>&1 || { tail -5 out/k27/build-kc.log; exit 1; }
 # The Bluetooth daemon requires the real consumer UC, while its hardware dependencies
 # must stay inert on this board. Check the linked metadata, not just the descriptor.
@@ -244,7 +254,7 @@ if [ "$BT_STACK_CHECK" = 1 ]; then
 fi
 # Apple's USB host stack (PIANO_USBHOST_STACK=1) must be inert without piano-usbhost=6: gated personalities only.
 if [ "${PIANO_USBHOST_STACK:-0}" = 1 ]; then
-  python3 tooling/k27/check-usbhost-stack.py out/k27/kc-k27-native.bin >&2 || { rm -f out/k27/kc-k27-native.bin; exit 1; }
+  python3 tooling/k27/check-usbhost-stack.py out/k27/kc-k27-native.bin $([ "${PIANO_USBHOST_A2:-0}" = 1 ] && echo --a2) >&2 || { rm -f out/k27/kc-k27-native.bin; exit 1; }
 fi
 if [ "$KC_ONLY" = 1 ]; then echo "PIANO_KC_ONLY=1: out/k27/kc-k27-native.bin ($(wc -c < out/k27/kc-k27-native.bin | tr -d ' ') bytes), no image" >&2; exit 0; fi
 # PIANO_TRUST / PIANO_SEED: another trust cache and Data seed for a test (e.g. tooling/k27/stage-soft-metal.py's, with a staged plugin).

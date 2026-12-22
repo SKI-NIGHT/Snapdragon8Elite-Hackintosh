@@ -33,6 +33,7 @@ export TURNIP_TREE=${TURNIP_TREE:-$(dirname "$TURNIP_K27_TREE")/UniXNU-turnip}
 export PIANO_K27_TREE=$T
 export K27_KERNEL=${K273_KERNEL:-$(ls -t "$T"/out/k27/kernel-k273-*-native.macho | head -1)}
 export KC_BASE=$I/kc/kc273-mac17j.bin
+export PIANO_KEXT_PROFILE=${PIANO_KEXT_PROFILE:-usbhost-a2}
 export KC_BUILDER=k27/kc-build273-piano.py
 export KC_COMPACT_LINKEDIT=${KC_COMPACT_LINKEDIT:-1}
 export PIANO_ADT_IDENTITY=configs/k273-adt.toml

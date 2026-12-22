@@ -238,7 +238,8 @@ write_root('Library/Preferences/com.apple.keyboardtype.plist', {
 # 5. Disable crash-looping/spinning Class A daemons on first boot (docs/policy.md §4.1).
 # The ecosystem daemons stay enabled on purpose and are never listed here or in disabled.501:
 # com.apple.fairplayd (DRM), com.apple.identityservicesd (iCloud / Apple ID), com.apple.bluetoothd
-# (Bluetooth + AirDrop) and com.apple.sharingd (AirDrop / Handoff).
+# (Bluetooth + AirDrop), com.apple.sharingd (AirDrop / Handoff), and com.apple.filesystems.fskitd
+# (external USB NTFS/exFAT/FAT32 Finder auto-mount via PianoUsbHostStack-gated lifs).
 write_root('private/var/db/com.apple.xpc.launchd/disabled.plist', {
     'com.apple.watchdogd': True,
     'com.apple.mobileactivationd': True,
@@ -246,7 +247,6 @@ write_root('private/var/db/com.apple.xpc.launchd/disabled.plist', {
     'com.apple.PerfPowerServices': True,
     'com.apple.AppSSODaemon': True,
     'com.apple.security.cryptexd': True,
-    'com.apple.filesystems.fskitd': True,
 }, 0o644)
 write_root('private/var/db/com.apple.xpc.launchd/disabled.501.plist', {
     'com.apple.passd': True,
