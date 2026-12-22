@@ -1850,7 +1850,7 @@
     {
       "path": "tooling/k27/build-native-piano-dwc3.sh",
       "old_sha256": "50c5490b957b96005e833c6031661f0756b413334135a047344d3d982f556707",
-      "new_sha256": "50c5490b957b96005e833c6031661f0756b413334135a047344d3d982f556707",
+      "new_sha256": "38c91bcb289231f90cd62051444112e3aa909f4586155bf7393898005bf6a26d",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -1930,7 +1930,7 @@
     {
       "path": "tooling/k27/build-native-piano-usbhost.sh",
       "old_sha256": "ebbe5db2181b101d582bd9fbf7563357cde178cdee3e03fcf7479002ed36fbc0",
-      "new_sha256": "ebbe5db2181b101d582bd9fbf7563357cde178cdee3e03fcf7479002ed36fbc0",
+      "new_sha256": "6b5655555cd7398922fc60f84db1505c031bb0bd6769a8adc35eb3484bc28505",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -1994,7 +1994,7 @@
     {
       "path": "tooling/k27/build-native-standin.sh",
       "old_sha256": "8c66e718f2ee5135e95486e999ac4536aff5766b9d6468bce38bb119931c9fb3",
-      "new_sha256": "8c66e718f2ee5135e95486e999ac4536aff5766b9d6468bce38bb119931c9fb3",
+      "new_sha256": "9039841315f75aae71f803f82f19b44949fbfc8084d4f3c340bf1f417ff3946a",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
