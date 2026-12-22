@@ -65,6 +65,8 @@ jobs:
       - name: Kext host suites
         run: |
           ./drivers/PianoDwc3/tests/run.sh
+          ./drivers/PianoUsbHost/tests/run.sh
+          ./drivers/ARMPlatformStandIn/tests/run-usb-spi-mux-host.sh
           ./drivers/PianoAudio/tests/run-audio-host.sh
           ./drivers/PianoIR/tests/run-ir-host.sh
           python3 drivers/PianoBluetooth/tests/run-firmware-host.py

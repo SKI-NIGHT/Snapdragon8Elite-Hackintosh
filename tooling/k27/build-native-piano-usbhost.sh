@@ -15,7 +15,9 @@ D=$(cd "$(dirname "$0")/../.." && pwd)
 P=$D/drivers/PianoUsbHost; O=$D/out/native-kexts/PianoUsbHost
 INC=(-I "$P" -I "$D/drivers/PianoDwc3" -I "$D/drivers/PianoPower" -I "$D/drivers/include")
 mkdir -p "$O/host-tests"
-for t in usbhost_host xhcihost_host smmu_identity_host ucsi_host dram_stage1_host; do
+for t in usbhost_host xhcihost_host smmu_identity_host ucsi_host role_vbus_host dram_stage1_host \
+         dock_power_host nub_interrupt_host session_lifecycle_host test_usbhost_pind_qmp_host \
+         test_xhci_peripherals_power_host; do
   "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror "${INC[@]}" "$P/tests/$t.cpp" -o "$O/host-tests/$t"
   "$O/host-tests/$t" || { echo "Error: PianoUsbHost host test $t failed" >&2; exit 1; }
 done

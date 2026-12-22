@@ -7,6 +7,11 @@
 # section 9); the one class here with an object (matched on IOResources), still no hardware.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
+O=$D/out/native-kexts/ARMPlatformStandIn
+mkdir -p "$O/host-tests"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror \
+  "$D/drivers/ARMPlatformStandIn/tests/test_usb_spi_mux_host.cpp" -o "$O/host-tests/test_usb_spi_mux_host"
+"$O/host-tests/test_usb_spi_mux_host" || { echo "Error: ARMPlatformStandIn test_usb_spi_mux_host failed" >&2; exit 1; }
 python3 "$D/tooling/k27/build-native-kext.py" ARMPlatformStandIn "$D/drivers/ARMPlatformStandIn/ARMPlatformStandIn.cpp" \
   "$D/drivers/ARMPlatformStandIn/UsbCableKeys.cpp" "$D/drivers/PianoUsbHostStandIn/PianoUsbHostStandIn.cpp" \
   "$D/drivers/ARMPlatformStandIn/DiagnosticDataStandIn.cpp" \
