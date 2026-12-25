@@ -1,5 +1,5 @@
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
-index 7aca458..bc97947 100644
+index 7aca458..6387eed 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
 @@ -273,7 +273,7 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
@@ -316,7 +316,7 @@ index 7aca458..bc97947 100644
    // the placeholder must be all zero bytes (DarwinBoot fills it)
    if (ExtraOffset != MAX_UINTN) {
      for (ExtraIndex = 0; ExtraIndex < DARWIN_EXTRA_RAM_PROP_BYTES; ExtraIndex++) {
-@@ -1057,20 +1179,82 @@ Boot (
+@@ -1057,20 +1179,83 @@ Boot (
    Status = ReadBootVideo (Video);
    if (EFI_ERROR (Status)) { goto Fail; }
    //
@@ -354,6 +354,7 @@ index 7aca458..bc97947 100644
 +        start = Run->PhysicalStart;
 +        if (Run->NumberOfPages > ((MAX_UINT64 - start) >> EFI_PAGE_SHIFT)) { TopoMapOk = FALSE; break; }
 +        end = start + ((UINT64)Run->NumberOfPages << EFI_PAGE_SHIFT);
++        if (end <= DARWIN_REGION0_BASE || start >= DARWIN_HIGH_DDR_MAX_END) { continue; }
 +        if (TopoRegionCount >= DARWIN_ABL_MAP_MAX) { TopoMapOk = FALSE; break; }
 +        mAblRegions[TopoRegionCount].base = start;
 +        mAblRegions[TopoRegionCount].size = end - start;
@@ -403,7 +404,7 @@ index 7aca458..bc97947 100644
      Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
      if (EFI_ERROR (Status)) {
        Print (L"DARWINBOOT: adopted window refused: GetMemoryMap %r\n", Status);
-@@ -1092,7 +1276,7 @@ Boot (
+@@ -1092,7 +1277,7 @@ Boot (
          start = Run->PhysicalStart;
          if (Run->NumberOfPages > ((MAX_UINT64 - start) >> EFI_PAGE_SHIFT)) { WinMapOk = FALSE; break; }
          end = start + ((UINT64)Run->NumberOfPages << EFI_PAGE_SHIFT);
@@ -412,7 +413,7 @@ index 7aca458..bc97947 100644
          if (WinRegionCount >= DARWIN_ABL_MAP_MAX) { WinMapOk = FALSE; break; }
          mAblRegions[WinRegionCount].base = start;
          mAblRegions[WinRegionCount].size = end - start;
-@@ -1101,14 +1285,19 @@ Boot (
+@@ -1101,14 +1286,19 @@ Boot (
          WinRegionCount++;
        }
        if (!WinMapOk ||
@@ -440,7 +441,7 @@ index 7aca458..bc97947 100644
          Status = EFI_UNSUPPORTED;
        } else {
          for (RunIndex = 0; RunIndex < TargetCount; RunIndex++) {
-@@ -1133,6 +1322,9 @@ Boot (
+@@ -1133,6 +1323,9 @@ Boot (
            Print (L"DARWINBOOT: adopted window 0x%lx..0x%lx (0x%lx bytes, %u runs, %u excluded holes)\n",
                   Address, Address + WindowSize, WindowSize,
                   (UINT32)AdoptedCount, (UINT32)mAdoptedHoleCount);
@@ -450,7 +451,7 @@ index 7aca458..bc97947 100644
          }
        }
      }
-@@ -1152,24 +1344,52 @@ Boot (
+@@ -1152,24 +1345,52 @@ Boot (
      Status = AllocateWindow (&Kernel, &WindowSize, &Address);
      if (EFI_ERROR (Status)) { goto Fail; }
    }
@@ -514,7 +515,7 @@ index 7aca458..bc97947 100644
      for (ExtraIndex = 0; ExtraIndex < ExtraCount; ) {
        EFI_PHYSICAL_ADDRESS RunBase = ExtraRuns[ExtraIndex].base;
        Status = gBS->AllocatePages (AllocateAddress, EfiReservedMemoryType, EFI_SIZE_TO_PAGES (ExtraRuns[ExtraIndex].size), &RunBase);
-@@ -1319,45 +1539,7 @@ Boot (
+@@ -1319,45 +1540,7 @@ Boot (
            READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
    DEBUG ((DEBUG_ERROR, "ID_AA64PFR0_EL1  0x%lx\n", READ_SYSREG (id_aa64pfr0_el1)));
    DEBUG ((DEBUG_ERROR, "\nExiting boot services. A green bar across the top\nmarks the loader handoff before the kernel branch.\n"));
@@ -561,7 +562,7 @@ index 7aca458..bc97947 100644
      MapSize = Capacity;
      Status = gBS->GetMemoryMap (&MapSize, Map, &Key, &Stride, &Version);
      if (EFI_ERROR (Status)) {
-@@ -1367,10 +1549,12 @@ Boot (
+@@ -1367,10 +1550,12 @@ Boot (
      Status = gBS->ExitBootServices (mImage, Key);
      if (!EFI_ERROR (Status)) {
        if (AdoptedWindow) {
@@ -576,17 +577,20 @@ index 7aca458..bc97947 100644
          // Flush only the allocated conventional sub-runs behind run 0; an
          // excluded hole is never touched with DC CIVAC (the firmware may not
          // map it or may fence it with XPU/TZ). DarwinEnter flushes run 0
-@@ -1384,6 +1568,15 @@ Boot (
+@@ -1384,6 +1569,18 @@ Boot (
                       Video[0], Video[2] * Video[4]);
          CpuDeadLoop ();
        }
-+      if (mTopologyOk && (mTopology.top_of_high_ddr > DARWIN_REGION1_END)) {
-+        if (DramBaseOffset != MAX_UINTN) {
-+          WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + DramBaseOffset), DARWIN_REGION1_END);
-+        }
-+        if (DramSizeOffset != MAX_UINTN) {
-+          WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + DramSizeOffset),
-+                            mTopology.top_of_high_ddr - DARWIN_REGION1_END);
++      if (mTopologyOk && (mTopology.top_of_high_ddr > DARWIN_REGION1_BASE)) {
++        UINT64 StdDramBase = (Address >= DARWIN_REGION1_END) ? DARWIN_REGION1_END : DARWIN_REGION1_BASE;
++        if (mTopology.top_of_high_ddr > StdDramBase) {
++          if (DramBaseOffset != MAX_UINTN) {
++            WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + DramBaseOffset), StdDramBase);
++          }
++          if (DramSizeOffset != MAX_UINTN) {
++            WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + DramSizeOffset),
++                              mTopology.top_of_high_ddr - StdDramBase);
++          }
 +        }
 +      }
        DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4]);

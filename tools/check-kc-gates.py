@@ -407,13 +407,19 @@ def gate6a_adt_boot_properties(adt):
     # The darwinboot adoption placeholders (optional; when present they must be the
     # exact zero-filled sizes; adopted mode requires the excluded one).
     for _name, _size in (("darwinboot-memory-excluded", 256), ("darwinboot-memory-outside", 1024),
-                         ("darwinboot-dram-banks", 256)):
+                         ("darwinboot-dram-banks", 256), ("piano-extra-ram", 384)):
         _value = props.get(("/chosen", _name))
         if _value is not None and (len(_value) != _size or _value != bytes(_size)):
             problems.append(f"/chosen:{_name} must be a zero-filled {_size}-byte placeholder")
     _boot_args = props.get(("/chosen", "piano-boot-args-ram"))
     _args_tokens = set(_boot_args.rstrip(b"\0").split()) if _boot_args else set()
-    if b"piano-mem-mode=adopted" in _args_tokens:
+    # boot_args.fit() keeps piano-mem-mode=adopted in the loader prefix (KEEP), so real split
+    # adopted ADTs carry /chosen:darwinboot-memory-excluded rather than the boot-arg token here.
+    _is_adopted = (
+        b"piano-mem-mode=adopted" in _args_tokens
+        or ("/chosen", "darwinboot-memory-excluded") in props
+    )
+    if _is_adopted:
         _excluded = props.get(("/chosen", "darwinboot-memory-excluded"))
         if _excluded is None or len(_excluded) != 256:
             problems.append("piano-mem-mode=adopted requires /chosen:darwinboot-memory-excluded"
@@ -440,8 +446,7 @@ def gate6a_adt_boot_properties(adt):
                     f"and dram-size={want[0]:#x} (got {dbase:#x}+{dsize:#x})"
                 )
     elif b"piano-gpu-tier=1" in _args_tokens or b"piano-gpu-tier=2" in _args_tokens:
-        _xram = props.get(("/chosen", "piano-extra-ram"))
-        if _xram is None or len(_xram) != 384 or _xram != bytes(384):
+        if ("/chosen", "piano-extra-ram") not in props:
             problems.append("standard mode with piano-gpu-tier=1|2 requires /chosen:piano-extra-ram"
                            " to be a 384-byte zero-filled placeholder")
     nvram = props.get(("/chosen", "nvram-proxy-data"))

@@ -408,6 +408,12 @@ step_image() {
         echo "Error: PIANO_MEM_MODE=standard conflicts with piano-mem-mode=adopted in PIANO_EXTRA_ARGS" >&2
         exit 2 ;;
     esac
+  elif [ "$PIANO_MEM_MODE" = adopted ]; then
+    case " ${PIANO_EXTRA_ARGS:-} " in
+      *" piano-mem-mode=standard "*|*" piano-mem-mode=legacy21g "*)
+        echo "Error: PIANO_MEM_MODE=adopted conflicts with non-adopted piano-mem-mode in PIANO_EXTRA_ARGS" >&2
+        exit 2 ;;
+    esac
   fi
   case "$PIANO_RAM_GB" in
     24|16|12|8|auto) image_env+=("PIANO_EXTRA_RAM=1") ;;

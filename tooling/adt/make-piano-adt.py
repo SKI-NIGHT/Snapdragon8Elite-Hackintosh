@@ -66,8 +66,7 @@ DRAM_22G = '0x580000000'
 def dram_size_for(owned_memory_size, memory_adoption=False):
     """The payload dram_size an owned-memory request needs:
     - standard (memory_adoption=False): None keeps the DTS/board's 13 GiB range at 0x8c0000000;
-      (13 GiB, 14 GiB] grows to the 16 GiB board's adopted 0x380000000 span at 0x880000000;
-      (14 GiB, 21 GiB] grows to 0x540000000 at 0x8c0000000; above 21 GiB grows to 0x580000000 at 0x880000000.
+      (13 GiB, 21 GiB] grows to 0x540000000 at 0x8c0000000; above 21 GiB grows to 0x580000000 at 0x880000000.
     - adopted (memory_adoption=True): always anchors /memory at 0x880000000 with the smallest
       SKU span (6 GiB / 10 GiB / 14 GiB / 22 GiB) covering owned_memory_size."""
     if memory_adoption:
@@ -80,9 +79,7 @@ def dram_size_for(owned_memory_size, memory_adoption=False):
         return DRAM_22G
     if owned_memory_size > DRAM_21G_INT:
         return DRAM_22G
-    if owned_memory_size > DRAM_14G_INT:
-        return DRAM_21G
-    return DRAM_14G if owned_memory_size > DRAM_13G else None
+    return DRAM_21G if owned_memory_size > DRAM_13G else None
 
 
 def dram_grow_command(dtb):

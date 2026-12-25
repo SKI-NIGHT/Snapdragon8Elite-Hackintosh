@@ -59,6 +59,17 @@ BLACKLIST = (
     (0xd8000000, 0xe3800000),
     (0xf3800000, 0x100000000),
 )
+# Effective region0 blacklist after firmware/patches/darwinboot/0006:
+# tightens Display_Demura tail (0xa7000000 -> 0xa6180000) and seals hwfence-shbuf (0xd4f00000 -> 0xd5100000).
+BLACKLIST_0006 = (
+    (0x80000000, 0x89e00000),
+    (0x9b000000, 0xa6180000),
+    (0xb8000000, 0xbd980000),
+    (0xd4e00000, 0xd5100000),
+    (0xd7f00000, 0xd8000000),
+    (0xd8000000, 0xe3800000),
+    (0xf3800000, 0x100000000),
+)
 HOLES = (
     (0x8af6fd000, 0x8b0000000),
     (0x8b5500000, 0x8b5700000),
@@ -1220,10 +1231,9 @@ class TestToolingEndToEnd(unittest.TestCase):
 
     def test_dram_size_for(self):
         self.assertIsNone(make_piano_adt.dram_size_for(0x340000000))
-        self.assertEqual(make_piano_adt.dram_size_for(0x340000001), make_piano_adt.DRAM_14G)
-        self.assertEqual(make_piano_adt.dram_size_for(0x37fe00000), make_piano_adt.DRAM_14G)
-        self.assertEqual(make_piano_adt.dram_size_for(0x380000000), make_piano_adt.DRAM_14G)
-        self.assertEqual(make_piano_adt.dram_size_for(0x380000001), make_piano_adt.DRAM_21G)
+        self.assertEqual(make_piano_adt.dram_size_for(0x340000001), make_piano_adt.DRAM_21G)
+        self.assertEqual(make_piano_adt.dram_size_for(0x37fe00000), make_piano_adt.DRAM_21G)
+        self.assertEqual(make_piano_adt.dram_size_for(0x380000000), make_piano_adt.DRAM_21G)
         self.assertEqual(make_piano_adt.dram_size_for(0x540000000), make_piano_adt.DRAM_21G)
         self.assertEqual(make_piano_adt.dram_size_for(0x540000001), make_piano_adt.DRAM_22G)
         self.assertEqual(make_piano_adt.dram_size_for(0x17fe00000, memory_adoption=True), make_piano_adt.DRAM_6G)
@@ -1264,6 +1274,9 @@ class TestToolingEndToEnd(unittest.TestCase):
             [(0xf3800000, 0x1000000)]))                      # into blacklist[7]
         self.assertFalse(check_ram_window.validate_region0_outside_runs(
             valid, reserved_envelope=((0xbd980000, 0xd4e00000),)))
+        # 0006 reclaimed Demura tail [0xa6180000, 0xa7000000) is valid; extended hwfence [0xd4f00000, 0xd5100000) is rejected.
+        self.assertTrue(check_ram_window.validate_region0_outside_runs([(0xa6180000, 0xe80000)]))
+        self.assertFalse(check_ram_window.validate_region0_outside_runs([(0xd4f00000, 0x200000)]))
 
     def test_valid_window_adopted_bound(self):
         self.assertTrue(check_ram_window.valid_window(0x53fe00000))
@@ -1273,7 +1286,7 @@ class TestToolingEndToEnd(unittest.TestCase):
         self.assertEqual(check_ram_window.ADOPTED_WINDOW_MAX, 0x580000000)
         self.assertEqual(check_ram_window.RUN_ADOPTED, (0x880000000, 0xe00000000))
         self.assertEqual(check_ram_window.REGION1_HOLES, HOLES)
-        self.assertEqual(check_ram_window.REGION0_BLACKLIST, BLACKLIST)
+        self.assertEqual(check_ram_window.REGION0_BLACKLIST, BLACKLIST_0006)
 
     def test_adopted_window_math(self):
         # the adopted window from the aligned base with a 0x57fe00000 request
@@ -1334,6 +1347,54 @@ class TestToolingEndToEnd(unittest.TestCase):
         ok, detail = kc_gates.gate6a_adt_boot_properties(with_xram)
         self.assertTrue(ok, detail)
 
+    def test_gate6a_split_boot_args_fit_adopted_and_standard(self):
+        # Verify Gate 6A against real boot_args.fit()-split ADTs where piano-mem-mode=adopted
+        # stays in the loader prefix (KEEP) and piano-gpu-tier=1 moves into /chosen:piano-boot-args-ram.
+        ba = load_module("boot_args_gate6a", DEVICE / "tooling/adt/boot_args.py")
+        adopted_line = [
+            "piano-long-boot-args=1", "piano-mem-mode=adopted", "piano-gpu-tier=1",
+            "piano-dpu-modes=120", "piano-extra-ram=1", "data-persist=0",
+        ]
+        prefix, tail = ba.fit(adopted_line, "ram", force=True)
+        self.assertIn("piano-mem-mode=adopted", prefix)
+        self.assertNotIn("piano-mem-mode=adopted", tail)
+        self.assertIn("piano-gpu-tier=1", tail)
+        tail_bytes = " ".join(tail).encode() + b"\0"
+
+        for req, dsize, label in ((0x17fe00000, 0x180000000, "8 GiB"),
+                                  (0x27fe00000, 0x280000000, "12 GiB"),
+                                  (0x37fe00000, 0x380000000, "16 GiB"),
+                                  (0x57fe00000, 0x580000000, "24 GiB")):
+            # Good split adopted ADT (even without piano-extra-ram): must PASS.
+            good = adt_extra_ram.add_memory_adoption_placeholders(
+                synth_adt(boot_args=tail_bytes, dram_base=0x880000000, dram_size=dsize, request=req))
+            ok, detail = kc_gates.gate6a_adt_boot_properties(good)
+            self.assertTrue(ok, f"{label} good split adopted: {detail}")
+            # Bad dram-base/dram-size on split adopted ADT: must be CAUGHT by Gate 6A.
+            bad = adt_extra_ram.add_memory_adoption_placeholders(
+                synth_adt(boot_args=tail_bytes, dram_base=0x8c0000000, dram_size=0x540000000, request=req))
+            ok, detail = kc_gates.gate6a_adt_boot_properties(bad)
+            self.assertFalse(ok, f"{label} bad split adopted unexpectedly passed")
+            self.assertIn(f"{label} adopted window", detail)
+
+        # Malformed piano-extra-ram placeholder must still be rejected in adopted mode.
+        bad_xram = adt_extra_ram.add_memory_adoption_placeholders(
+            synth_adt(boot_args=tail_bytes, dram_base=0x880000000, dram_size=0x380000000,
+                      request=0x37fe00000, extra_chosen=[("piano-extra-ram", b"\x01" * 384)]))
+        ok, detail = kc_gates.gate6a_adt_boot_properties(bad_xram)
+        self.assertFalse(ok)
+        self.assertIn("piano-extra-ram", detail)
+
+        # Standard split ADT (no darwinboot-memory-excluded) with piano-gpu-tier=1 requires piano-extra-ram.
+        std_line = ["piano-long-boot-args=1", "piano-gpu-tier=1", "piano-dpu-modes=120", "data-persist=0"]
+        _, std_tail = ba.fit(std_line, "ram", force=True)
+        std_adt = synth_adt(boot_args=" ".join(std_tail).encode() + b"\0")
+        ok, detail = kc_gates.gate6a_adt_boot_properties(std_adt)
+        self.assertFalse(ok)
+        self.assertIn("piano-extra-ram", detail)
+        ok, detail = kc_gates.gate6a_adt_boot_properties(adt_extra_ram.add_extra_ram(std_adt))
+        self.assertTrue(ok, detail)
+
     def test_chosen_reads_adopted_flag(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "plain.adt"
@@ -1380,6 +1441,23 @@ class TestPatchSyntax(unittest.TestCase):
         self.assertIn("DarwinWindowFitDynamic", text)
         self.assertIn("0xd5100000ULL", text)
         self.assertIn("0xa6180000ULL", text)
+        # Cross-check check-ram-window.py REGION0_BLACKLIST against 0005 + 0006 MemoryAdoption.h.
+        p5_hdr = PATCH_0005.read_text()
+        m5 = re.search(r"DarwinPianoRegion0Blacklist\[7\]\s*=\s*\{(.*?)\};", p5_hdr, re.S)
+        self.assertIsNotNone(m5)
+        entries = [(int(a, 16), int(b, 16))
+                   for a, b in re.findall(r"\{(0x[0-9a-fA-F]+)ULL,\s*(0x[0-9a-fA-F]+)ULL\}", m5.group(1))]
+        # Apply 0006's '-' -> '+' replacements inside the DarwinPianoRegion0Blacklist hunk.
+        m6 = re.search(r"DarwinPianoRegion0Blacklist\[7\]\s*=\s*\{(.*?)(?=^@@|^diff --git|\Z)", text, re.S | re.M)
+        self.assertIsNotNone(m6)
+        removed = re.findall(r"^-\s*\{(0x[0-9a-fA-F]+)ULL,\s*(0x[0-9a-fA-F]+)ULL\}", m6.group(1), re.M)
+        added = re.findall(r"^\+\s*\{(0x[0-9a-fA-F]+)ULL,\s*(0x[0-9a-fA-F]+)ULL\}", m6.group(1), re.M)
+        self.assertEqual(len(removed), len(added))
+        repl = {(int(a, 16), int(b, 16)): (int(c, 16), int(d, 16))
+                for (a, b), (c, d) in zip(removed, added)}
+        effective = tuple(repl.get(pair, pair) for pair in entries)
+        self.assertEqual(effective, BLACKLIST_0006)
+        self.assertEqual(check_ram_window.REGION0_BLACKLIST, effective)
         labels = re.findall(
             r"\b(M0|M1a|M1b|M2a|M2b|M3a|M3b|M4|Batch|Wave|Carbon|mem-research|"
             r"mem-dev|mem-reviewer|P0|P1|P2)\b", text)
