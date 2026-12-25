@@ -412,11 +412,38 @@ def gate6a_adt_boot_properties(adt):
         if _value is not None and (len(_value) != _size or _value != bytes(_size)):
             problems.append(f"/chosen:{_name} must be a zero-filled {_size}-byte placeholder")
     _boot_args = props.get(("/chosen", "piano-boot-args-ram"))
-    if _boot_args and b"piano-mem-mode=adopted" in _boot_args:
+    _args_tokens = set(_boot_args.rstrip(b"\0").split()) if _boot_args else set()
+    if b"piano-mem-mode=adopted" in _args_tokens:
         _excluded = props.get(("/chosen", "darwinboot-memory-excluded"))
         if _excluded is None or len(_excluded) != 256:
             problems.append("piano-mem-mode=adopted requires /chosen:darwinboot-memory-excluded"
                            " to be a 256-byte placeholder")
+        _dbase = props.get(("/chosen", "dram-base"))
+        _dsize = props.get(("/chosen", "dram-size"))
+        _msize = props.get(("/chosen", "darwinboot-memory-size"))
+        if _dbase and _dsize and _msize and len(_dbase) == 8 and len(_dsize) == 8 and len(_msize) == 8:
+            dbase = struct.unpack("<Q", _dbase)[0]
+            dsize = struct.unpack("<Q", _dsize)[0]
+            msize = struct.unpack("<Q", _msize)[0]
+            want = None
+            if 0x140000000 < msize <= 0x180000000:
+                want = (0x180000000, "8 GiB")
+            elif 0x240000000 < msize <= 0x280000000:
+                want = (0x280000000, "12 GiB")
+            elif 0x340000000 < msize <= 0x380000000:
+                want = (0x380000000, "16 GiB")
+            elif msize > 0x540000000:
+                want = (0x580000000, "24 GiB")
+            if want is not None and (dbase != 0x880000000 or dsize != want[0]):
+                problems.append(
+                    f"{want[1]} adopted window {msize:#x} requires /chosen dram-base=0x880000000 "
+                    f"and dram-size={want[0]:#x} (got {dbase:#x}+{dsize:#x})"
+                )
+    elif b"piano-gpu-tier=1" in _args_tokens or b"piano-gpu-tier=2" in _args_tokens:
+        _xram = props.get(("/chosen", "piano-extra-ram"))
+        if _xram is None or len(_xram) != 384 or _xram != bytes(384):
+            problems.append("standard mode with piano-gpu-tier=1|2 requires /chosen:piano-extra-ram"
+                           " to be a 384-byte zero-filled placeholder")
     nvram = props.get(("/chosen", "nvram-proxy-data"))
     if nvram is not None:
         if len(nvram) != 65536 or nvram[:4] != b"3VVN":

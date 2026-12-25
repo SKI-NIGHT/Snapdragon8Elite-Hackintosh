@@ -1220,9 +1220,22 @@ class TestToolingEndToEnd(unittest.TestCase):
 
     def test_dram_size_for(self):
         self.assertIsNone(make_piano_adt.dram_size_for(0x340000000))
-        self.assertEqual(make_piano_adt.dram_size_for(0x340000001), make_piano_adt.DRAM_21G)
+        self.assertEqual(make_piano_adt.dram_size_for(0x340000001), make_piano_adt.DRAM_14G)
+        self.assertEqual(make_piano_adt.dram_size_for(0x37fe00000), make_piano_adt.DRAM_14G)
+        self.assertEqual(make_piano_adt.dram_size_for(0x380000000), make_piano_adt.DRAM_14G)
+        self.assertEqual(make_piano_adt.dram_size_for(0x380000001), make_piano_adt.DRAM_21G)
         self.assertEqual(make_piano_adt.dram_size_for(0x540000000), make_piano_adt.DRAM_21G)
         self.assertEqual(make_piano_adt.dram_size_for(0x540000001), make_piano_adt.DRAM_22G)
+        self.assertEqual(make_piano_adt.dram_size_for(0x17fe00000, memory_adoption=True), make_piano_adt.DRAM_6G)
+        self.assertEqual(make_piano_adt.dram_size_for(0x27fe00000, memory_adoption=True), make_piano_adt.DRAM_10G)
+        self.assertEqual(make_piano_adt.dram_size_for(0x37fe00000, memory_adoption=True), make_piano_adt.DRAM_14G)
+        self.assertEqual(make_piano_adt.dram_size_for(0x57fe00000, memory_adoption=True), make_piano_adt.DRAM_22G)
+        self.assertEqual(make_piano_adt.DRAM_6G, "0x180000000")
+        self.assertEqual(make_piano_adt.DRAM_10G, "0x280000000")
+        self.assertEqual(make_piano_adt.DRAM_14G, "0x380000000")
+        self.assertEqual(make_piano_adt.dram_grow_6g_command("/tmp/t.dtb")[-4:], ["8", "80000000", "1", "80000000"])
+        self.assertEqual(make_piano_adt.dram_grow_10g_command("/tmp/t.dtb")[-4:], ["8", "80000000", "2", "80000000"])
+        self.assertEqual(make_piano_adt.dram_grow_14g_command("/tmp/t.dtb")[-4:], ["8", "80000000", "3", "80000000"])
         self.assertEqual(make_piano_adt.DRAM_22G, "0x580000000")
         self.assertEqual(make_piano_adt.DRAM_21G_INT, 0x540000000)
 
@@ -1297,6 +1310,29 @@ class TestToolingEndToEnd(unittest.TestCase):
             synth_adt(boot_args=adopted_args))
         ok, _ = kc_gates.gate6a_adt_boot_properties(injected)
         self.assertTrue(ok)                                   # adopted with placeholder
+
+    def test_gate6a_adopted_dram_span_and_standard_gpu_tier(self):
+        for req, dsize, label in ((0x17fe00000, 0x180000000, "8 GiB"),
+                                  (0x27fe00000, 0x280000000, "12 GiB"),
+                                  (0x37fe00000, 0x380000000, "16 GiB")):
+            good = adt_extra_ram.add_memory_adoption_placeholders(
+                synth_adt(boot_args=b"piano-mem-mode=adopted\0",
+                          dram_base=0x880000000, dram_size=dsize, request=req))
+            ok, detail = kc_gates.gate6a_adt_boot_properties(good)
+            self.assertTrue(ok, detail)
+            bad = adt_extra_ram.add_memory_adoption_placeholders(
+                synth_adt(boot_args=b"piano-mem-mode=adopted\0",
+                          dram_base=0x8c0000000, dram_size=0x540000000, request=req))
+            ok, detail = kc_gates.gate6a_adt_boot_properties(bad)
+            self.assertFalse(ok)
+            self.assertIn(f"{label} adopted window", detail)
+        no_xram = synth_adt(boot_args=b"piano-dpu-modes=120 piano-gpu-tier=1\0")
+        ok, detail = kc_gates.gate6a_adt_boot_properties(no_xram)
+        self.assertFalse(ok)
+        self.assertIn("piano-extra-ram", detail)
+        with_xram = adt_extra_ram.add_extra_ram(no_xram)
+        ok, detail = kc_gates.gate6a_adt_boot_properties(with_xram)
+        self.assertTrue(ok, detail)
 
     def test_chosen_reads_adopted_flag(self):
         with tempfile.TemporaryDirectory() as tmp:

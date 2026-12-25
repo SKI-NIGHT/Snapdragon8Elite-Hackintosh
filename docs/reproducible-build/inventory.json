@@ -686,7 +686,7 @@
       "id": "script.build-native-image.sh",
       "category": "scripts",
       "path": "tooling/k27/build-native-image.sh",
-      "sha256": "395a468bb292a2e0775498c3714a19a23e8ac2cba3e13bf2b4f69f2b95b3b57b",
+      "sha256": "fdfa61929ee71eee96d95a8274e3a70cc389a989b2d045019c767e39216af0d3",
       "origin": "upstream lenzhang/UniXNU-xiaomipad8pro@5ba8df86 (absorbed into first-party tree)",
       "class": "A",
       "status": "committed",
@@ -1355,7 +1355,7 @@
       "id": "gate.check-kc-gates.py",
       "category": "gate",
       "path": "tools/check-kc-gates.py",
-      "sha256": "f556c1f9c87e2e6f2b10d2f6f1da344afd8edd3f554bea522202efa2c9ce83f7",
+      "sha256": "d34d5bbcc934d47a70ef1ee0dd68403de5280226a7cf33554eccded8267de8bb",
       "origin": "5 automatic KC/image binary hard gates (keep-set closure, NativeUfs symbol ABI, store guard, trustcache pairing, window cap)",
       "class": "A",
       "status": "committed",
@@ -1771,7 +1771,7 @@
     {
       "path": "tooling/k27/build-native-image.sh",
       "old_sha256": "8eb5533a8a0c6d5d20fc4f0d5293eabe9c289141eeb60c5b288cd6165b73c48d",
-      "new_sha256": "395a468bb292a2e0775498c3714a19a23e8ac2cba3e13bf2b4f69f2b95b3b57b",
+      "new_sha256": "fdfa61929ee71eee96d95a8274e3a70cc389a989b2d045019c767e39216af0d3",
       "source": "fix/oss-linux-build-and-ci",
       "class": "A",
       "status": "committed"
@@ -2179,7 +2179,7 @@
     {
       "path": "tools/check-kc-gates.py",
       "old_sha256": "1a5df35d13d293f0a97f08916f6641424609550b054fde0de5eb1bf57a79201a",
-      "new_sha256": "f556c1f9c87e2e6f2b10d2f6f1da344afd8edd3f554bea522202efa2c9ce83f7",
+      "new_sha256": "d34d5bbcc934d47a70ef1ee0dd68403de5280226a7cf33554eccded8267de8bb",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -2259,7 +2259,7 @@
     {
       "path": "tooling/adt/check-ram-window.py",
       "old_sha256": "a5c20753231baf5964766476d1d4525424dc88b68ecf5a3cbb984c8ea5c77bc6",
-      "new_sha256": "552ae61cd4193a805df8f33c711b27710763de3d53285c79732f4a0397e51069",
+      "new_sha256": "b67b55db91e50a0bd493c56782ff8346c7c560a80a613ec8914125755f95b317",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -2267,7 +2267,7 @@
     {
       "path": "tooling/adt/make-piano-adt.py",
       "old_sha256": "255ad7deb53f6db08fcb7ea471fa8afc4069b5baf7899f93ccf3fb8cd9700b11",
-      "new_sha256": "ecfd952b8ee9345a6936a0dc5a7b83b8f6f69445b65420458d8aaf0af34ede47",
+      "new_sha256": "538053b9f2446d6b6cae86f65042c3c9479363934a8a82120de4ae193ce12963",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -3003,7 +3003,7 @@
     {
       "path": "tooling/linux/build-all-linux.sh",
       "old_sha256": "360f49a92ed94845d804e8f6d4f2b7efb073f81b815ae63c41d9abd3abd78269",
-      "new_sha256": "ccc23b83a0e4d426ffda3729f255748fc8cb97e0d3644ba1f9b329d284c35de9",
+      "new_sha256": "b752666e6e3a23b677f9ad9259befce02e64d9790428bd145403e23a7be95852",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -3219,7 +3219,7 @@
     {
       "path": "tools/tests/test_memory_adoption_geometry.py",
       "old_sha256": "e6c97da9b2aa50ea945a82f468006d6d6357c630db6e23a4b8f0d78ada252ab5",
-      "new_sha256": "32ef636c6af4b9118e96f4fa99c8afb1b00c84f99962919d4ee0e19b5f0cb26b",
+      "new_sha256": "dfb3f85ddf1997b40223062432206ec9ad8e748e1deb5428ee6408b837ab3a94",
       "source": "public-main",
       "class": "A",
       "status": "committed"
