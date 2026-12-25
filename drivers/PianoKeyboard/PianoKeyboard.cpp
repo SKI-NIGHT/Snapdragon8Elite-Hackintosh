@@ -816,7 +816,7 @@ class PianoKeyboard : public IOService {
   void armIrq();
   bool publish();
   void serve();
-  bool readFrame(bool speculative = false, pianokeyboard::mt2::TpFrame *mtBatch = nullptr, unsigned *mtBatchCount = nullptr, unsigned mtBatchCap = 0);
+  bool readFrame(bool speculative = false, pianokeyboard::mt2::TpFrame *mtBatch = nullptr, unsigned *mtBatchCount = nullptr, unsigned mtBatchCap = 0, uint64_t *lossUsOut = nullptr);
   void dispatch(const Report &r);
   void coverAttached(bool on, const char *why);
   bool sendCommand(uint8_t cmd, uint8_t value, const char *what);
@@ -1597,9 +1597,13 @@ IOReturn PianoKeyboard::sendClickpadButton(uint32_t mask, uint64_t tsUs)
   pianokeyboard::clickpad::encodeButtonReport(mask, ptr);
   const IOReturn rc = sendWithTime(Kind::pointer, ptr, sizeof ptr, tsUs);
   fClickpadLastErr = rc;
-  if (rc != kIOReturnSuccess) ++fClickpadErrors;
-  if (++fClickpadLogs <= 5 || rc != kIOReturnSuccess)
-    note("clickpad: companion pointer button mask=%#x -> %s (%#x)", mask, rc == kIOReturnSuccess ? "ok" : "FAILED", rc);
+  if (rc != kIOReturnSuccess) {
+    ++fClickpadErrors;
+    if (fClickpadErrors <= 5 || fClickpadErrors % 100 == 0)
+      note("clickpad: companion pointer button mask=%#x -> FAILED (%#x, %u errors)", mask, rc, fClickpadErrors);
+  } else if (++fClickpadLogs <= 5) {
+    note("clickpad: companion pointer button mask=%#x -> ok (0)", mask);
+  }
   return rc;
 }
 
@@ -1616,9 +1620,9 @@ void PianoKeyboard::resetClickpad(const char *why)
 void PianoKeyboard::deliverMt2Batch(const pianokeyboard::mt2::TpFrame *frames, unsigned count, uint64_t nowUsVal)
 {
   if (!count || !mt2Enabled()) return;
+  if (count > 24) count = 24;
   if (count > 1u) fMtCoalesced += count - 1u;
   uint64_t tsUs[24] = {};
-  if (count > 24) count = 24;
   fMtPacer.pace(count, nowUsVal, tsUs);
   for (unsigned i = 0; i < count; ++i) {
     pianokeyboard::mt2::TpFrame mtFrame = frames[i];
@@ -1825,7 +1829,7 @@ void PianoKeyboard::coverAttached(bool on, const char *why)
   fKeepaliveMs = nowMs() + 12000;
 }
 
-bool PianoKeyboard::readFrame(bool speculative, pianokeyboard::mt2::TpFrame *mtBatchOut, unsigned *mtBatchOutCount, unsigned mtBatchOutCap)
+bool PianoKeyboard::readFrame(bool speculative, pianokeyboard::mt2::TpFrame *mtBatchOut, unsigned *mtBatchOutCount, unsigned mtBatchOutCap, uint64_t *lossUsOut)
 {
   if (fI2cRecovery.isQuiesced()) return false;
   const uint8_t reg = kRegRuntime;
@@ -1853,18 +1857,14 @@ bool PianoKeyboard::readFrame(bool speculative, pianokeyboard::mt2::TpFrame *mtB
     if (++fConsecutiveErrors <= 5 || fReadErrors % 100 == 0) note("frame read %u: %s (%u errors)", fReads, i2cName(r), fReadErrors);
     if (r == I2c::busBusy || r == I2c::stretchTimeout) (void)fBus.recover();
     fMtAssembler.reset();
-    fMtEncoder.notePacketLoss(frameUs);
+    if (lossUsOut) *lossUsOut = frameUs;
+    else fMtEncoder.notePacketLoss(frameUs);
     handleI2cRecovery(now);
     return false;
   }
   fConsecutiveErrors = 0;
   fI2cRecovery.onHealthy(now);
   fQuiesceLogged = false;
-  if (fHalfBit.onHealthy()) {
-    fBus.setHalfUs(fHalfBit.currentUs());
-    setProperty("piano-keyboard-halfbit", uint64_t(fHalfBit.currentUs()), 32);
-    note("i2c: adaptive half-bit recovered -> %u us (recovery #%u)", fHalfBit.currentUs(), fHalfBit.recoveries());
-  }
   if (speculative && fHaveLastGoodFrame && frameBytesEqual(fFrame, fLastGoodFrame)) {
     ++fDupFrames;
     ++fEmpty;
@@ -1907,9 +1907,16 @@ bool PianoKeyboard::readFrame(bool speculative, pianokeyboard::mt2::TpFrame *mtB
   // Atomic frame acceptance (SunUEFI PianoPogoReport.c / CoverFixture policy): reject the entire frame on
   // structural error, trailer checksum mismatch, or invalid sub-report payload, and reset any in-flight tail.
   if (f != Frame::reports || !sumOk || !payloadsOk) {
+    fHalfBit.resetHealthyStreak();
     fMtAssembler.reset();
-    fMtEncoder.notePacketLoss(frameUs);
+    if (lossUsOut) *lossUsOut = frameUs;
+    else fMtEncoder.notePacketLoss(frameUs);
     return false;
+  }
+  if (fHalfBit.onHealthy()) {
+    fBus.setHalfUs(fHalfBit.currentUs());
+    setProperty("piano-keyboard-halfbit", uint64_t(fHalfBit.currentUs()), 32);
+    note("i2c: adaptive half-bit recovered -> %u us (recovery #%u)", fHalfBit.currentUs(), fHalfBit.recoveries());
   }
   memcpy(fLastGoodFrame, fFrame, kFrameBytes);
   fHaveLastGoodFrame = true;
@@ -2204,7 +2211,8 @@ void PianoKeyboard::serve()
       bool gotReport = false;
       pianokeyboard::mt2::TpFrame burstMt[24] = {};
       unsigned burstMtCount = 0;
-      while (readFrame(burst == 0 && firstSpeculative, burstMt, &burstMtCount, 24u)) {
+      uint64_t burstLostUs = 0;
+      while (readFrame(burst == 0 && firstSpeculative, burstMt, &burstMtCount, 24u, &burstLostUs)) {
         gotReport = true;
         const bool more = (rd32(pinVa(kIrq) + kIntrStatus) & 1) != 0;
         if (more) wr32(pinVa(kIrq) + kIntrStatus, 0);
@@ -2218,6 +2226,8 @@ void PianoKeyboard::serve()
       }
       // Pace the entire burst together so back-to-back I2C reads backward-anchor at ~8 ms instead of 2 ms spikes.
       if (burstMtCount) deliverMt2Batch(burstMt, burstMtCount, burstMt[burstMtCount - 1u].timeUs);
+      // Arm stuck-down watchdog after flushing pre-loss buffered frames so encodeFrame() does not clear lossArmed_.
+      if (burstLostUs) fMtEncoder.notePacketLoss(burstLostUs);
       if (gotReport) fPoll.activity(now);   // reports came
     }
     if (fCover.running()) tickMt2();

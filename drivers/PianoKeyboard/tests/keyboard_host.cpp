@@ -2059,11 +2059,11 @@ static void testTrackpadDriftRegressions()
     gf.c[0] = {10, true, true, true, 1500, 900};
     guard.filter(gf, 1060ull);
     CHECK(gf.count == 1u);
-    // Resting thumb stays excluded even if primary finger crosses kRestY.
+    // Resting thumb (>= 12 mm separated from navigating finger above kRestY) stays excluded even if index crosses kRestY.
     gf.buttons = 0u;
     gf.count = 2u;
     gf.c[0] = {11, true, true, true, 1500, 1900};
-    gf.c[1] = {12, true, true, true, 1500, 1500};
+    gf.c[1] = {12, true, true, true, 1500, 1100};
     guard.filter(gf, 2000ull);
     CHECK(gf.count == 1u && gf.c[0].id == 12u);
     gf.count = 2u;
@@ -2071,6 +2071,27 @@ static void testTrackpadDriftRegressions()
     gf.c[1] = {12, true, true, true, 1500, 1720};
     guard.filter(gf, 2010ull);
     CHECK(gf.count == 1u && gf.c[0].id == 12u);
+    // Press-edge freezes e->resting (already-resting thumb does not wake mid-click).
+    gf.buttons = 1u;
+    gf.count = 2u;
+    gf.c[0] = {11, true, true, true, 1500, 1900};
+    gf.c[1] = {12, true, true, true, 1500, 1100};
+    guard.filter(gf, 2020ull);
+    CHECK(gf.count == 1u && gf.c[0].id == 12u);
+    // New finger landing on a press-edge frame near bottom is not classified as resting.
+    gf.buttons = 1u;
+    gf.count = 2u;
+    gf.c[0] = {14, true, true, true, 1000, 1950};
+    gf.c[1] = {15, true, true, true, 1500, 1100};
+    guard.filter(gf, 2030ull);
+    CHECK(gf.count == 2u);
+    // Close two-finger tap near bottom edge (< 12 mm apart) must NOT suppress the lower finger.
+    gf.buttons = 0u;
+    gf.count = 2u;
+    gf.c[0] = {16, true, true, true, 1500, 1620};
+    gf.c[1] = {17, true, true, true, 1850, 1740};
+    guard.filter(gf, 2500ull);
+    CHECK(gf.count == 2u);
     // Touchscreen crosstalk veto suppresses new cover touch while screen is touched.
     screenActive = true;
     gf.count = 1u;
@@ -2079,13 +2100,105 @@ static void testTrackpadDriftRegressions()
     CHECK(gf.count == 0u && guard.vetoSuppressed() == 1u);
   }
 
-  // F6-11: AdaptiveHalfBit recovers back to initialUs after sustained healthy streak.
+  // F6-11 & Review #4: AdaptiveHalfBit recovers only after sustained validated streak; corrupt frame resets streak.
   {
     AdaptiveHalfBit hb;
     hb.configure(1u, 2u);
     CHECK(hb.onRetry() && hb.currentUs() == 2u);
     for (uint32_t i = 0; i < AdaptiveHalfBit::kInitialRecoverStreak - 1u; ++i) CHECK(!hb.onHealthy());
+    hb.resetHealthyStreak();  // e.g. checksum/payload failure breaks streak
+    CHECK(!hb.onHealthy() && hb.currentUs() == 2u);
+    for (uint32_t i = 0; i < AdaptiveHalfBit::kInitialRecoverStreak - 2u; ++i) CHECK(!hb.onHealthy());
     CHECK(hb.onHealthy() && hb.currentUs() == 1u && hb.recoveries() == 1u);
+  }
+
+  // Review #1: Mt2Encoder::tick() & tickWaitMs() stay monotonic when TpPacer emits a future timestamp.
+  {
+    TpPacer pacer;
+    Mt2Encoder enc;
+    uint8_t rep[kMaxReportBytes] = {};
+    uint64_t ts[3] = {};
+    pacer.pace(1, 100000ull, ts);
+    TpFrame f{};
+    f.count = 1u;
+    f.c[0] = {1, true, false, true, 1600, 1000};
+    CHECK(enc.encodeFrame(f, ts[0], rep) > 0u);
+
+    // Tight 3-frame burst at nowUs=101500 pushes ts[2] ahead of nowUs (103000 > 101500).
+    pacer.pace(3, 101500ull, ts);
+    CHECK(ts[2] > 101500ull);
+    CHECK(enc.encodeFrame(f, ts[0], rep) > 0u);
+    CHECK(enc.encodeFrame(f, ts[1], rep) > 0u);
+    f.c[0].tip = false;  // lift enters kTrackBreaking with lastHostUs_ = ts[2] > 101500
+    CHECK(enc.encodeFrame(f, ts[2], rep) > 0u);
+    CHECK(enc.needsTick());
+
+    // Immediate tick(nowUs=101500) must NOT fire early or move lastHostUs_ backward.
+    CHECK(enc.tick(101500ull, rep) == 0u);
+    const uint32_t expectedWait = uint32_t(((ts[2] + kTickUs - 101500ull) + 999ull) / 1000ull);
+    CHECK(enc.tickWaitMs(101500ull) == expectedWait && expectedWait >= 9u);
+    CHECK(enc.tick(ts[2] + kTickUs - 1ull, rep) == 0u);
+    CHECK(enc.tick(ts[2] + kTickUs, rep) > 0u);
+  }
+
+  // Review #2: Clickpad bounds release retries, and Press #2 failure preserves Press #1 release & separation.
+  {
+    // (a) Persistent companion failure hits kMaxReleaseRetries cap instead of looping forever at 125 Hz.
+    pianokeyboard::clickpad::Clickpad cpCap;
+    bool ok = true;
+    auto disp = [&](uint32_t) -> bool { return ok; };
+    CHECK(cpCap.frame(1u, 1u, true, disp) == 0u && cpCap.forwarded() == 1u);
+    ok = false;
+    CHECK(cpCap.frame(0u, 1u, true, disp) == 0u && cpCap.releasePending() && cpCap.forwarded() == 1u);
+    for (uint8_t i = 1u; i < pianokeyboard::clickpad::Clickpad::kMaxReleaseRetries; ++i) {
+      CHECK(!cpCap.retryRelease(disp));
+      CHECK(cpCap.releasePending() && cpCap.forwarded() == 1u);
+    }
+    CHECK(!cpCap.retryRelease(disp));
+    CHECK(!cpCap.releasePending() && cpCap.forwarded() == 0u && !cpCap.separate() &&
+          cpCap.stats().releaseAbandoned == 1u);
+    // Persistent failure across reset() also shares the bounded cap and cannot re-arm forever.
+    ok = true;
+    CHECK(cpCap.frame(1u, 1u, true, disp) == 0u && cpCap.forwarded() == 1u);
+    ok = false;
+    for (uint8_t i = 0u; i < pianokeyboard::clickpad::Clickpad::kMaxReleaseRetries; ++i) cpCap.reset(disp);
+    CHECK(!cpCap.releasePending() && cpCap.forwarded() == 0u && !cpCap.separate() &&
+          cpCap.stats().releaseAbandoned == 2u);
+
+    // (b) Press #1 ok -> Release #1 fails -> Press #2 fails (even with enabled=false) preserves forwarded_=1 & releasePending_.
+    pianokeyboard::clickpad::Clickpad cpKeep;
+    uint32_t lastMask = 99u;
+    ok = true;
+    auto disp2 = [&](uint32_t m) -> bool {
+      lastMask = m;
+      return ok;
+    };
+    CHECK(cpKeep.frame(1u, 1u, true, disp2) == 0u && cpKeep.forwarded() == 1u && cpKeep.separate());
+    ok = false;
+    CHECK(cpKeep.frame(0u, 1u, true, disp2) == 0u && cpKeep.releasePending() && cpKeep.forwarded() == 1u);
+    // Press #2 arrives while runtime toggle enabled=false and companion still fails:
+    CHECK(cpKeep.frame(1u, 1u, false, disp2) == 0u);
+    CHECK(cpKeep.forwarded() == 1u && cpKeep.releasePending() && cpKeep.separate());
+    // Companion recovers: retryRelease cleanly sends mask 0 and clears Press #1.
+    ok = true;
+    CHECK(cpKeep.retryRelease(disp2) && lastMask == 0u && !cpKeep.releasePending() && cpKeep.forwarded() == 0u);
+  }
+
+  // Review #3: Burst-tail packet loss armed AFTER flushing pre-loss touch-down keeps watchdog active.
+  {
+    Mt2Encoder enc;
+    uint8_t rep[kMaxReportBytes] = {};
+    TpFrame down{};
+    down.count = 1u;
+    down.c[0] = {7, true, false, true, 1600, 1000};
+    // Simulate burst: frame 0 buffered while encoder is idle (!busy), frame 1 fails at 1001500 us -> flush first, then notePacketLoss.
+    CHECK(!enc.busy());
+    CHECK(enc.encodeFrame(down, 1000000ull, rep) > 0u);
+    enc.notePacketLoss(1001500ull);
+    CHECK(enc.busy() && enc.needsTick());
+    CHECK(enc.tick(1100000ull, rep) == 0u);
+    CHECK(enc.tickWaitMs(1100000ull) >= 50u);
+    CHECK(enc.tick(1151500ull, rep) > kHeaderBytes + kFrameHeaderBytes && enc.stats().watchdogReleases == 1u);
   }
 
   // F8-10B/10C/10D/10E: Legacy Pointer clamps coords, unbiased diagonal lock(), preserves slow pause Y, thumb hysteresis.

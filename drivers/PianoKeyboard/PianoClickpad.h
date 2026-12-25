@@ -18,6 +18,7 @@ struct ClickpadStats {
   uint32_t passthroughFrames = 0;
   uint32_t pointerDispatches = 0;
   uint32_t releaseRetries = 0;
+  uint32_t releaseAbandoned = 0;
   uint32_t resets = 0;
 };
 
@@ -193,17 +194,30 @@ class PressSettler {
 // Retries failed release dispatches so a transient companion HID failure cannot leave a button stuck.
 class Clickpad {
  public:
+  static constexpr uint8_t kMaxReleaseRetries = 8u;
+
   template <typename Dispatch>
   bool retryRelease(Dispatch &&dispatch)
   {
     if (!releasePending_) return true;
     ++stats_.pointerDispatches;
     ++stats_.releaseRetries;
-    if (!detail::invokeDispatch(dispatch, 0u)) return false;
-    releasePending_ = false;
-    forwarded_ = 0u;
-    if (!pressed_) separate_ = false;
-    return true;
+    if (detail::invokeDispatch(dispatch, 0u)) {
+      releasePending_ = false;
+      releaseRetryCount_ = 0u;
+      forwarded_ = 0u;
+      if (!pressed_) separate_ = false;
+      return true;
+    }
+    if (++releaseRetryCount_ >= kMaxReleaseRetries) {
+      // Companion HID is persistently closed/unavailable (e.g. session teardown/sleep): stop 125 Hz polling.
+      releasePending_ = false;
+      releaseRetryCount_ = 0u;
+      forwarded_ = 0u;
+      if (!pressed_) separate_ = false;
+      ++stats_.releaseAbandoned;
+    }
+    return false;
   }
 
   template <typename Dispatch>
@@ -211,7 +225,7 @@ class Clickpad {
   {
     const uint32_t phys = physical & 3u;
     if (releasePending_) (void)retryRelease(dispatch);
-    if (!pressed_ && phys) separate_ = enabled;
+    if (!pressed_ && !releasePending_ && phys) separate_ = enabled;
     if (!separate_) {
       pressed_ = phys;
       if (phys) ++stats_.passthroughFrames;
@@ -225,18 +239,28 @@ class Clickpad {
         if (ok) {
           forwarded_ = 0u;
           releasePending_ = false;
-        } else {
-          // Keep forwarded_ non-zero and retry release on subsequent frames/ticks.
-          releasePending_ = (forwarded_ != 0u);
+          releaseRetryCount_ = 0u;
+        } else if (forwarded_ != 0u) {
+          // Keep forwarded_ non-zero and retry release on subsequent frames/ticks (bounded by kMaxReleaseRetries).
+          if (!releasePending_) releaseRetryCount_ = 0u;
+          releasePending_ = true;
         }
       } else if (ok) {
         forwarded_ = nextMask;
         releasePending_ = false;
+        releaseRetryCount_ = 0u;
         ++stats_.separatedPresses;
         if (forwarded_ == 2u) ++stats_.rightClicks;
       } else {
-        forwarded_ = 0u;
-        releasePending_ = false;
+        // Press failure: if an earlier press is still latched on the companion HID (forwarded_ != 0),
+        // preserve forwarded_ and releasePending_ instead of dropping its pending release.
+        if (forwarded_ != 0u) {
+          if (!releasePending_) releaseRetryCount_ = 0u;
+          releasePending_ = true;
+        } else {
+          releasePending_ = false;
+          releaseRetryCount_ = 0u;
+        }
       }
       pressed_ = phys;
     }
@@ -253,6 +277,12 @@ class Clickpad {
       if (detail::invokeDispatch(dispatch, 0u)) {
         forwarded_ = 0u;
         releasePending_ = false;
+        releaseRetryCount_ = 0u;
+      } else if (++releaseRetryCount_ >= kMaxReleaseRetries) {
+        forwarded_ = 0u;
+        releasePending_ = false;
+        releaseRetryCount_ = 0u;
+        ++stats_.releaseAbandoned;
       } else {
         releasePending_ = true;
       }
@@ -266,6 +296,7 @@ class Clickpad {
   uint32_t forwarded() const { return forwarded_; }
   bool separate() const { return separate_; }
   bool releasePending() const { return releasePending_; }
+  uint8_t releaseRetryCount() const { return releaseRetryCount_; }
   const ClickpadStats &stats() const { return stats_; }
 
  private:
@@ -273,6 +304,7 @@ class Clickpad {
   uint32_t forwarded_ = 0u;
   bool separate_ = false;
   bool releasePending_ = false;
+  uint8_t releaseRetryCount_ = 0u;
   ClickpadStats stats_{};
 };
 

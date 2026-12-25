@@ -117,7 +117,7 @@ class AdaptiveHalfBit {
     }
     return false;
   }
-  // Restores initial half-bit timing after sustained healthy reads with exponential backoff (bounded retries).
+  // Restores initial half-bit timing after sustained healthy validated frames with exponential backoff (bounded retries).
   bool onHealthy() {
     if (current_ <= initial_ || recoveries_ >= kMaxRecoveries) return false;
     if (++healthyStreak_ < recoverThreshold_) return false;
@@ -128,6 +128,8 @@ class AdaptiveHalfBit {
     recoverThreshold_ *= 4u;
     return true;
   }
+  // Resets the sustained healthy streak when a frame fails checksum or structural/payload validation.
+  void resetHealthyStreak() { healthyStreak_ = 0u; }
   uint32_t currentUs() const { return current_; }
   uint32_t initialUs() const { return initial_; }
   bool fellBack() const { return fellBack_; }
@@ -544,6 +546,7 @@ class Mt2InputGuard {
   static constexpr int32_t kRestHysteresis = 150;
   static constexpr int32_t kRestStayMove = 80;
   static constexpr int32_t kRestWakeMove = 150;
+  static constexpr uint32_t kRestMinSepUm = 12000u;  // 12 mm minimum separation so close bottom-edge two-finger taps pass
 
   void configure(uint32_t typingMs, bool restingThumb, bool invertY,
                  bool (*tapVeto)(void *, uint32_t) = nullptr, void *tapVetoCtx = nullptr) {
@@ -562,14 +565,9 @@ class Mt2InputGuard {
   void filter(TpFrame &f, uint64_t nowMs) {
     bool present[kMaxEntries] = {};
     const bool pressed = (f.buttons & 3u) != 0u;
-    bool aboveRest = false;
     for (unsigned i = 0; i < f.count && i < TpFrame::kMaxSlots; ++i) {
       const TpContact &c = f.c[i];
       if (!c.tip) continue;
-      if (c.confident) {
-        const int32_t oy = orientedY(c.y);
-        if (oy < kRestY) aboveRest = true;
-      }
       if (Entry *e = findEntry(c.id)) present[e - entries_] = true;
     }
     for (unsigned i = 0; i < kMaxEntries; ++i)
@@ -601,17 +599,20 @@ class Mt2InputGuard {
             e->suppressed = true;
             ++vetoSuppressed_;
           }
-          if (!e->suppressed && restingThumb_ && c.confident && aboveRest && oy >= kRestY) {
+          // Freeze resting classification on press-edge frames and require spacing from any partner above kRestY.
+          if (!pressed && !e->suppressed && restingThumb_ && c.confident && oy >= kRestY &&
+              restThumbQualifies(f, c.id, c.x, oy)) {
             e->resting = true;
             ++restingSuppressed_;
           }
         }
-      } else {
+      } else if (!pressed) {
         const int32_t dx = c.x >= e->downX ? (c.x - e->downX) : (e->downX - c.x);
         const int32_t dy = oy >= e->downY ? (oy - e->downY) : (e->downY - oy);
         if (e->resting) {
           if (oy < kRestY - kRestHysteresis || dx > kRestWakeMove || dy > kRestWakeMove) e->resting = false;
-        } else if (restingThumb_ && c.confident && aboveRest && oy >= kRestY && dx <= kRestStayMove && dy <= kRestStayMove) {
+        } else if (restingThumb_ && c.confident && oy >= kRestY && dx <= kRestStayMove && dy <= kRestStayMove &&
+                   restThumbQualifies(f, c.id, c.x, oy)) {
           e->resting = true;
           ++restingSuppressed_;
         }
@@ -644,6 +645,26 @@ class Mt2InputGuard {
   int32_t orientedY(int32_t rawY) const {
     const int32_t cy = rawY < 0 ? 0 : (rawY > int32_t(kTouchYMax) ? int32_t(kTouchYMax) : rawY);
     return invertY_ ? (int32_t(kTouchYMax) - cy) : cy;
+  }
+  static uint64_t distSqUm(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+    const uint64_t dx = uint64_t(x1 > x0 ? x1 - x0 : x0 - x1);
+    const uint64_t dy = uint64_t(y1 > y0 ? y1 - y0 : y0 - y1);
+    const uint64_t ux = dx * (kWidthHmm * 10ull) / kTouchXMax;
+    const uint64_t uy = dy * (kHeightHmm * 10ull) / kTouchYMax;
+    return ux * ux + uy * uy;
+  }
+  bool restThumbQualifies(const TpFrame &f, uint8_t id, int32_t cx, int32_t coy) const {
+    constexpr uint64_t kMinSepSq = uint64_t(kRestMinSepUm) * uint64_t(kRestMinSepUm);
+    bool farAbove = false;
+    for (unsigned i = 0; i < f.count && i < TpFrame::kMaxSlots; ++i) {
+      const TpContact &o = f.c[i];
+      if (!o.tip || !o.confident || o.id == id) continue;
+      const int32_t ooy = orientedY(o.y);
+      const uint64_t d2 = distSqUm(cx, coy, o.x, ooy);
+      if (d2 < kMinSepSq) return false;  // close companion finger (e.g. bottom-edge two-finger tap/scroll)
+      if (ooy < kRestY) farAbove = true;
+    }
+    return farAbove;
   }
 
   Entry *findEntry(uint8_t id) {
@@ -731,13 +752,14 @@ class Mt2Encoder {
     for (unsigned i = 0; i < kMaxTracks && !urgent; ++i)
       if (t_[i].state == kTrackBreaking || t_[i].state == kTrackBroken) urgent = true;
     if (urgent) {
-      const uint64_t elapsed = nowUs >= lastHostUs_ ? (nowUs - lastHostUs_) : 0ull;
-      const uint64_t remUs = elapsed < kTickUs ? (kTickUs - elapsed) : 1000ull;
+      const uint64_t targetUs = lastHostUs_ + kTickUs;
+      const uint64_t remUs = (nowUs < targetUs) ? (targetUs - nowUs) : 1000ull;
       const uint32_t ms = uint32_t((remUs + 999ull) / 1000ull);
       return ms ? ms : 1u;
     }
-    const uint64_t elapsed = nowUs >= lossAtUs_ ? (nowUs - lossAtUs_) : 0ull;
-    const uint64_t remUs = elapsed < kLossWatchdogUs ? (kLossWatchdogUs - elapsed) : 1000ull;
+    const uint64_t lossTargetUs = lossAtUs_ + kLossWatchdogUs;
+    const uint64_t targetUs = lossTargetUs > lastHostUs_ ? lossTargetUs : lastHostUs_;
+    const uint64_t remUs = (nowUs < targetUs) ? (targetUs - nowUs) : 1000ull;
     const uint32_t ms = uint32_t((remUs + 999ull) / 1000ull);
     return ms ? ms : 1u;
   }
@@ -831,7 +853,8 @@ class Mt2Encoder {
     for (unsigned i = 0; i < kMaxTracks; ++i)
       if (t_[i].state == kTrackBreaking || t_[i].state == kTrackBroken) lifting = true;
     if (!lifting && !idlePending_) {
-      if (lossArmed_ && busy() && nowUs >= lossAtUs_ && (nowUs - lossAtUs_) >= kLossWatchdogUs) {
+      if (lossArmed_ && busy() && nowUs >= lossAtUs_ && nowUs >= lastHostUs_ &&
+          (nowUs - lossAtUs_) >= kLossWatchdogUs) {
         lossArmed_ = false;
         ++stats_.watchdogReleases;
         ++stats_.tickFrames;
@@ -839,7 +862,7 @@ class Mt2Encoder {
       }
       return 0u;
     }
-    if (nowUs >= lastHostUs_ && nowUs - lastHostUs_ < kTickUs) return 0u;
+    if (nowUs < lastHostUs_ || nowUs - lastHostUs_ < kTickUs) return 0u;
     const uint32_t ts = stamp(nowUs);
     ++stats_.tickFrames;
     if (!lifting) {
