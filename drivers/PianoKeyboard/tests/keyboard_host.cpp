@@ -16,6 +16,7 @@
 #include "CmdDb.h"
 #include "HidDescriptors.h"
 #include "PianoMt2.h"
+#include "PianoClickpad.h"
 #include "CoverPower.h"
 #include "HallSim.h"
 #include "../PianoBacklight/PianoBacklightClient.h"
@@ -1817,6 +1818,319 @@ static void testMt2Trackpad()
   }
 }
 
+// Regression suite covering INPUT-001 drift, jump, recoil, ghost-contact, clickpad and legacy defects (F1-F8).
+static void testTrackpadDriftRegressions()
+{
+  using namespace pianokeyboard::mt2;
+  using namespace pianokeyboard::clickpad;
+
+  auto signExt13 = [](uint32_t v) -> int16_t { return int16_t(int32_t(v << 19) >> 19); };
+  auto decodeTs = [](const uint8_t *rep) -> uint32_t {
+    return (uint32_t(rep[9]) >> 3) | (uint32_t(rep[10]) << 5) | (uint32_t(rep[11]) << 13);
+  };
+  auto decodeN = [](uint32_t len) -> unsigned {
+    return len >= kHeaderBytes + kFrameHeaderBytes ? (len - kHeaderBytes - kFrameHeaderBytes) / kContactBytes : 0u;
+  };
+  auto decodeC = [&](const uint8_t *rep, unsigned idx, int16_t &x13, int16_t &y13, uint8_t &finger, uint8_t &stage,
+                     uint8_t &major, uint8_t &mtId) {
+    const uint8_t *cp = rep + kHeaderBytes + kFrameHeaderBytes + idx * kContactBytes;
+    const uint32_t w = le32(cp);
+    x13 = signExt13(w & 0x1fffu);
+    y13 = signExt13((w >> 13) & 0x1fffu);
+    finger = uint8_t((w >> 26) & 7u);
+    stage = uint8_t((w >> 29) & 7u);
+    major = cp[4];
+    mtId = cp[8] & 0x0fu;
+  };
+
+  constexpr uint8_t kT = 1u | 2u | 4u;
+
+  // F1-1 & F1-13: dropped >3-finger tail followed by genuine all-zero cnt==0 lift must release fingers & button.
+  {
+    TpAssembler a;
+    uint8_t head[kTouchpadBytes], lift[kTouchpadBytes];
+    TpFrame out{};
+    report(head, 1u, {{kT, 1, 500, 500}, {kT, 2, 900, 500}, {kT, 3, 1300, 500}}, 4);
+    CHECK(!a.feed(head, 10000ull, out) && a.expectingTail());
+    report(lift, 0u, {}, 0);
+    CHECK(a.feed(lift, 18000ull, out) && !a.expectingTail());
+    CHECK(out.count == 0u && out.buttons == 0u && a.droppedTails() == 1u);
+  }
+
+  // F1-2: late continuation tail with live slots past kTailTimeoutUs must NOT forge an all-up lift.
+  {
+    TpAssembler a;
+    uint8_t head[kTouchpadBytes], lateTail[kTouchpadBytes];
+    TpFrame out{};
+    report(head, 0u, {{kT, 1, 500, 500}, {kT, 2, 900, 500}, {kT, 3, 1300, 500}}, 4);
+    CHECK(!a.feed(head, 10000ull, out));
+    report(lateTail, 0u, {{kT, 4, 1700, 500}}, 0);
+    CHECK(!a.feed(lateTail, 27000ull, out) && a.expiredTails() == 1u && !a.expectingTail());
+  }
+
+  // F1-3 & F6: invalid cnt > 5 rejected in both TpAssembler and validFramePayloads; corrupt attach checksum rejected.
+  {
+    TpAssembler a;
+    uint8_t bad[kTouchpadBytes];
+    TpFrame out{};
+    report(bad, 0u, {{kT, 1, 500, 500}}, 255);
+    CHECK(!a.feed(bad, 10000ull, out) && a.invalidCounts() == 1u && !a.expectingTail());
+
+    uint8_t frame[kFrameBytes];
+    pack(frame, 1, {std::vector<uint8_t>(bad, bad + kTouchpadBytes)});
+    Report rs[24];
+    unsigned n = 0;
+    CHECK(unpackFrame(frame, rs, 24, &n) == Frame::reports && n == 1 && !validFramePayloads(rs, n));
+
+    auto badAttach = vendor(0x23, 0xa2, {0x01, 0x00, 0xff, 0x22}, 32);
+    badAttach[10] ^= 0xff;
+    pack(frame, 2, {badAttach});
+    CHECK(unpackFrame(frame, rs, 24, &n) == Frame::reports && !validFramePayloads(rs, n));
+    CHECK(frameBytesEqual(frame, frame));
+  }
+
+  // F2-12 + PressSettler + invertY: Clickpad retries failed release, settles 50 ms press jitter, honors invertY.
+  {
+    Clickpad cp;
+    bool allow = true;
+    std::vector<uint32_t> sent;
+    auto disp = [&](uint32_t m) -> bool {
+      sent.push_back(m);
+      return allow;
+    };
+    CHECK(cp.frame(1u, 1u, true, disp) == 0u && cp.forwarded() == 1u);
+    allow = false;
+    CHECK(cp.frame(0u, 1u, true, disp) == 0u && cp.releasePending() && cp.forwarded() == 1u);
+    allow = true;
+    CHECK(cp.retryRelease(disp) && !cp.releasePending() && cp.forwarded() == 0u && cp.stats().releaseRetries == 1u);
+
+    // invertY=true: raw y=200 maps to oriented y=1935 (bottom fifth resting thumb), raw y=1200 -> 935 (above).
+    TpFrame inv{};
+    inv.count = 2u;
+    inv.c[0] = {1, true, false, true, 1600, 200};
+    inv.c[1] = {2, true, false, true, 1600, 1200};
+    CHECK(countConfidentFingers(inv, true, true) == 1u);
+    inv.c[1].confident = false;
+    CHECK(countConfidentFingers(inv, true, true) == 1u);
+    inv.c[0].tip = false;
+    CHECK(countConfidentFingers(inv, true, true) == 0u);
+
+    // PressSettler holds micro-jitter during 50 ms click edge, releases after 50 ms or deliberate drag breakout.
+    PressSettler ps;
+    TpFrame pf{};
+    pf.count = 1u;
+    pf.c[0] = {1, true, true, true, 1500, 1000};
+    ps.filter(pf, 100000ull, 0u);
+    pf.c[0].x = 1520;
+    ps.filter(pf, 108000ull, 1u);  // press edge anchors at 1520
+    pf.c[0].x = 1545;              // +25 counts slip during click -> frozen to 1520
+    ps.filter(pf, 120000ull, 1u);
+    CHECK(pf.c[0].x == 1520 && ps.settledFrames() == 1u);
+    pf.c[0].x = 1545;              // past 50 ms settle window -> free
+    ps.filter(pf, 160000ull, 1u);
+    CHECK(pf.c[0].x == 1545 && !ps.active());
+  }
+
+  // F3-4C/4D/15: TpPacer minimizes tight-burst overshoot, stamp rounds smoothly and stays synced across idle pauses.
+  {
+    TpPacer p;
+    p.configure(8000ull);
+    uint64_t ts[4] = {};
+    p.pace(1u, 100000ull, ts);
+    p.pace(3u, 101500ull, ts);
+    CHECK(ts[0] == 101000ull && ts[1] == 102000ull && ts[2] == 103000ull);  // strictly 1 ms step, not +1500 us excess
+
+    Mt2Encoder enc;
+    uint8_t rep[kMaxReportBytes] = {};
+    TpFrame f{};
+    f.count = 1u;
+    f.c[0] = {1, true, true, true, 1600, 1000};
+    enc.encodeFrame(f, 1000000ull, rep);
+    const uint32_t ts0 = decodeTs(rep);
+    // 10 frames at 8.3 ms cadence -> average dt must be 8.3 ms (83 ms total, not 80 ms truncated).
+    uint32_t tsEnd = ts0;
+    for (unsigned i = 1; i <= 10; ++i) {
+      f.c[0].x = 1600 + int32_t(i);
+      enc.encodeFrame(f, 1000000ull + uint64_t(i) * 8300ull, rep);
+      tsEnd = decodeTs(rep);
+    }
+    CHECK((tsEnd - ts0) == 83u);
+
+    // Lift to idle, wait 500 ms -> next touch ts21 advances ~500 ms (not clamped to 100 ms).
+    f.count = 0u;
+    enc.encodeFrame(f, 1091000ull, rep);
+    enc.tick(1099000ull, rep);
+    enc.tick(1107000ull, rep);
+    CHECK(!enc.busy());
+    const uint32_t tsIdle = decodeTs(rep);
+    f.count = 1u;
+    f.c[0] = {2, true, true, true, 1600, 1000};
+    enc.encodeFrame(f, 1607000ull, rep);
+    CHECK((decodeTs(rep) - tsIdle) == 500u);
+  }
+
+  // F4-5/6/9/14 & F5-7: edge clamp +1..+4, lift recoil freeze, inRange, palm break+geometry, loss watchdog, Mt2InputGuard.
+  {
+    Mt2Encoder enc;
+    uint8_t rep[kMaxReportBytes] = {};
+    TpFrame f{};
+    int16_t x13 = 0, y13 = 0;
+    uint8_t finger = 0, stage = 0, major = 0, mtId = 0;
+
+    // Edge overshoot +1 clamps cleanly without break/remake.
+    f.count = 1u;
+    f.c[0] = {1, true, true, true, int32_t(kTouchXMax), 1000};
+    uint32_t len = enc.encodeFrame(f, 1000000ull, rep);
+    decodeC(rep, 0, x13, y13, finger, stage, major, mtId);
+    const uint8_t id0 = mtId;
+    f.c[0].x = int32_t(kTouchXMax) + 1;
+    len = enc.encodeFrame(f, 1008000ull, rep);
+    CHECK(decodeN(len) == 1u && enc.stats().oorDropped == 0u);
+    decodeC(rep, 0, x13, y13, finger, stage, major, mtId);
+    CHECK(stage == kStageTouch && mtId == id0 && x13 == Mt2Encoder::toX13(int32_t(kTouchXMax)));
+    f.count = 0u;
+    enc.encodeFrame(f, 1012000ull, rep);
+    enc.tick(1020000ull, rep);
+    enc.tick(1028000ull, rep);
+    CHECK(!enc.busy());
+
+    // Lift-off with shifted centroid must freeze last stable coordinate in kStageBreak (zero recoil).
+    f.count = 1u;
+    f.c[0] = {1, true, true, true, 1600, 1000};
+    enc.encodeFrame(f, 1036000ull, rep);
+    f.c[0] = {1, false, true, true, 1400, 1000};
+    len = enc.encodeFrame(f, 1044000ull, rep);
+    CHECK(decodeN(len) == 1u);
+    decodeC(rep, 0, x13, y13, finger, stage, major, mtId);
+    CHECK(stage == kStageBreak && x13 == Mt2Encoder::toX13(1600));
+    enc.tick(1052000ull, rep);
+    enc.tick(1060000ull, rep);
+
+    // Windows Precision Touchpad compatibility: tip=true with inRange=false (flags=0x05) MUST be accepted,
+    // and real hardware lift-off (flags=0x04: tip=false, inRange=false, confident=true) must lift at frozen coords.
+    f.count = 1u;
+    f.c[0] = {2, true, false, true, 1600, 1000};
+    len = enc.encodeFrame(f, 1070000ull, rep);
+    CHECK(decodeN(len) == 1u);
+    f.c[0] = {2, false, false, true, 1450, 1000};
+    len = enc.encodeFrame(f, 1074000ull, rep);
+    CHECK(decodeN(len) == 1u);
+    decodeC(rep, 0, x13, y13, finger, stage, major, mtId);
+    CHECK(stage == kStageBreak && x13 == Mt2Encoder::toX13(1600));
+    enc.tick(1082000ull, rep);
+    enc.tick(1090000ull, rep);
+    CHECK(!enc.busy());
+
+    // Confident finger turning into palm breaks old fingertip and emits palm geometry (major == kPalmMajor).
+    f.c[0] = {3, true, true, true, 1600, 1000};
+    enc.encodeFrame(f, 1100000ull, rep);
+    f.c[0].confident = false;
+    len = enc.encodeFrame(f, 1108000ull, rep);
+    CHECK(decodeN(len) == 2u);
+    uint8_t f0 = 0, s0 = 0, m0 = 0, i0 = 0, f1 = 0, s1 = 0, m1 = 0, i1 = 0;
+    decodeC(rep, 0, x13, y13, f0, s0, m0, i0);
+    decodeC(rep, 1, x13, y13, f1, s1, m1, i1);
+    CHECK(s0 == kStageBreak && f0 != kFingerPalm && s1 == kStageMake && f1 == kFingerPalm && m1 == kPalmMajor);
+
+    // Loss-armed stuck-down watchdog releases ghost contact 150 ms after packet loss if no follow-up frame arrives.
+    enc.tick(1116000ull, rep);  // drain breaking finger
+    enc.notePacketLoss(1120000ull);
+    CHECK(enc.needsTick() && enc.tick(1190000ull, rep) == 0u);
+    len = enc.tick(1270000ull, rep);
+    CHECK(len > kHeaderBytes + kFrameHeaderBytes && enc.stats().watchdogReleases == 1u);
+    enc.tick(1278000ull, rep);
+    enc.tick(1286000ull, rep);
+    CHECK(!enc.busy());
+
+    // Mt2InputGuard: typingMs suppresses new touch (unless pressed), restingThumb filters bottom-fifth thumb with hysteresis.
+    Mt2InputGuard guard;
+    bool screenActive = false;
+    auto vetoCb = [](void *ctx, uint32_t) -> bool { return *static_cast<bool *>(ctx); };
+    guard.configure(250u, true, false, vetoCb, &screenActive);
+    guard.keyTyped(1000ull);
+    TpFrame gf{};
+    gf.count = 1u;
+    gf.c[0] = {10, true, true, true, 1500, 900};
+    guard.filter(gf, 1050ull);
+    CHECK(gf.count == 0u && guard.typingSuppressed() == 1u);
+    // Physical click cancels suppression.
+    gf.count = 1u;
+    gf.buttons = 1u;
+    gf.c[0] = {10, true, true, true, 1500, 900};
+    guard.filter(gf, 1060ull);
+    CHECK(gf.count == 1u);
+    // Resting thumb stays excluded even if primary finger crosses kRestY.
+    gf.buttons = 0u;
+    gf.count = 2u;
+    gf.c[0] = {11, true, true, true, 1500, 1900};
+    gf.c[1] = {12, true, true, true, 1500, 1500};
+    guard.filter(gf, 2000ull);
+    CHECK(gf.count == 1u && gf.c[0].id == 12u);
+    gf.count = 2u;
+    gf.c[0] = {11, true, true, true, 1500, 1900};
+    gf.c[1] = {12, true, true, true, 1500, 1720};
+    guard.filter(gf, 2010ull);
+    CHECK(gf.count == 1u && gf.c[0].id == 12u);
+    // Touchscreen crosstalk veto suppresses new cover touch while screen is touched.
+    screenActive = true;
+    gf.count = 1u;
+    gf.c[0] = {13, true, true, true, 1200, 800};
+    guard.filter(gf, 3000ull);
+    CHECK(gf.count == 0u && guard.vetoSuppressed() == 1u);
+  }
+
+  // F6-11: AdaptiveHalfBit recovers back to initialUs after sustained healthy streak.
+  {
+    AdaptiveHalfBit hb;
+    hb.configure(1u, 2u);
+    CHECK(hb.onRetry() && hb.currentUs() == 2u);
+    for (uint32_t i = 0; i < AdaptiveHalfBit::kInitialRecoverStreak - 1u; ++i) CHECK(!hb.onHealthy());
+    CHECK(hb.onHealthy() && hb.currentUs() == 1u && hb.recoveries() == 1u);
+  }
+
+  // F8-10B/10C/10D/10E: Legacy Pointer clamps coords, unbiased diagonal lock(), preserves slow pause Y, thumb hysteresis.
+  {
+    uint8_t tp[kTouchpadBytes], out[2][kPointerBytes];
+    // 10B: unclamped 65535 clamps to kTouchXMax.
+    Pointer pClamp;
+    touchpad(tp, 0, {{kT, 1, 3100, 1000}});
+    pClamp.touch(tp, 0, out);
+    touchpad(tp, 0, {{kT, 1, 65535, 1000}});
+    CHECK(pClamp.touch(tp, 8, out) == 1 && px(out[0]) == int16_t(kTouchXMax - 3100));
+
+    // 10C: (1, 1) diagonal micro-scroll must unlock free (both wheel and pan), not horizontal-only.
+    Pointer pLock;
+    int wheel = 0, pan = 0;
+    for (unsigned i = 0; i <= 80; ++i) {
+      touchpad(tp, 0, {{kT, 1, uint16_t(1000 + i), uint16_t(1000 + i)},
+                       {kT, 2, uint16_t(1400 + i), uint16_t(1000 + i)}});
+      const unsigned n = pLock.touch(tp, i * 8ull, out);
+      for (unsigned j = 0; j < n; ++j) {
+        wheel += int8_t(out[j][5]);
+        pan += int8_t(out[j][6]);
+      }
+    }
+    CHECK(pan > 0 && wheel < 0);
+
+    // 10D: slow dy=+1 every 65 ms (> pauseGapMs=60) must accumulate Y motion instead of losing it.
+    Pointer pSlow;
+    int sumY = 0;
+    for (unsigned i = 0; i <= 30; ++i) {
+      touchpad(tp, 0, {{kT, 1, 1500, uint16_t(1000 + i)}});
+      const unsigned n = pSlow.touch(tp, uint64_t(i) * 65ull, out);
+      for (unsigned j = 0; j < n; ++j) sumY += py(out[j]);
+    }
+    CHECK(sumY == 20);
+
+    // 10E: primary finger crossing kRestY with resting thumb already excluded must keep moving, not snap to scroll.
+    Pointer pThumb;
+    touchpad(tp, 0, {{kT, 1, 1500, 1900}, {kT, 2, 1500, 1500}});
+    pThumb.touch(tp, 0, out);
+    touchpad(tp, 0, {{kT, 1, 1500, 1900}, {kT, 2, 1500, 1710}});
+    CHECK(pThumb.touch(tp, 10, out) == 1 && py(out[0]) > 0 && out[0][5] == 0);
+  }
+}
+
 int main(int argc, char **argv)
 {
   bool noFirmware = false;
@@ -1852,6 +2166,7 @@ int main(int argc, char **argv)
   testHallDebounce();
   testHallSim();
   testMt2Trackpad();
+  testTrackpadDriftRegressions();
   if (failures) {
     std::printf("keyboard_host: %d failure(s)\n", failures);
     return 1;

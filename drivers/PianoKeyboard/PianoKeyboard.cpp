@@ -1498,12 +1498,16 @@ void PianoKeyboard::publishMt2Telemetry()
     setProperty("piano-keyboard-mt-gets", uint64_t(__atomic_load_n(&hid->fFeatureGets, __ATOMIC_RELAXED)), 32);
     setProperty("piano-keyboard-mt-sets", uint64_t(__atomic_load_n(&hid->fFeatureSets, __ATOMIC_RELAXED)), 32);
     setProperty("piano-keyboard-mt-fails", uint64_t(__atomic_load_n(&hid->fFeatureFailures, __ATOMIC_RELAXED)), 32);
-    setProperty("piano-keyboard-mt-dups", 0ull, 32);
+    setProperty("piano-keyboard-mt-dups", uint64_t(st.duplicateIds + fDupFrames), 32);
     setProperty("piano-keyboard-mt-bumped", uint64_t(st.timestampBumps), 32);
-    setProperty("piano-keyboard-mt-coalesced", 0ull, 32);
+    setProperty("piano-keyboard-mt-coalesced", uint64_t(fMtCoalesced), 32);
     setProperty("piano-keyboard-mt-jumps", uint64_t(st.jumps), 32);
     setProperty("piano-keyboard-mt-ticks", uint64_t(st.tickFrames), 32);
     setProperty("piano-keyboard-mt-oor", uint64_t(st.oorDropped), 32);
+    setProperty("piano-keyboard-mt-watchdog", uint64_t(st.watchdogReleases), 32);
+    setProperty("piano-keyboard-mt-invalid-cnt", uint64_t(fMtAssembler.invalidCounts()), 32);
+    setProperty("piano-keyboard-mt-guard-suppressed",
+                uint64_t(fMtGuard.typingSuppressed() + fMtGuard.restingSuppressed() + fMtGuard.vetoSuppressed()), 32);
     setProperty("piano-keyboard-mt-last-ts", uint64_t(fMtEncoder.lastTs21()), 64);
   }
   publishI2cRecoveryTelemetry();
