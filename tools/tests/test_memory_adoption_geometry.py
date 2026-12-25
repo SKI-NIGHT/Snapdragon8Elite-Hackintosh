@@ -1362,6 +1362,29 @@ class TestPatchSyntax(unittest.TestCase):
         self.assertIn("0x57fe00000ULL,0x580000000ULL};", text)
         self.assertIn("0x580200000ULL", text)
 
+    def test_0006_structure(self):
+        patch_0006 = DEVICE / "firmware/patches/darwinboot/0006-DarwinBoot-dynamic-holes-and-dram-discovery.patch"
+        text = patch_0006.read_text()
+        self.assertNotIn(b"\0", patch_0006.read_bytes())
+        for rel in ("DarwinBootPkg/Driver/MemoryAdoption.h",
+                    "DarwinBootPkg/Driver/DarwinBoot.c",
+                    "Test/memory-adoption.c",
+                    "Test/test-extra-ram-adt.py",
+                    "Test/dynamic-holes.c"):
+            self.assertIn(f"diff --git a/{rel} b/{rel}", text)
+        self.assertIn("BSD-2-Clause-Patent", text)
+        self.assertIn("DarwinMemDiscoverTopology", text)
+        self.assertIn("DarwinMemPlanAdoptedWindowDynamic", text)
+        self.assertIn("DarwinMemPlanRegion1WcPool", text)
+        self.assertIn("DarwinMemFdtTrustedForAdoption", text)
+        self.assertIn("DarwinWindowFitDynamic", text)
+        self.assertIn("0xd5100000ULL", text)
+        self.assertIn("0xa6180000ULL", text)
+        labels = re.findall(
+            r"\b(M0|M1a|M1b|M2a|M2b|M3a|M3b|M4|Batch|Wave|Carbon|mem-research|"
+            r"mem-dev|mem-reviewer|P0|P1|P2)\b", text)
+        self.assertEqual(labels, [], f"0006 internal labels: {sorted(set(labels))}")
+
     def test_0021_no_nul(self):
         self.assertNotIn(b"\0", PATCH_0021.read_bytes())
 
