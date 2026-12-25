@@ -1747,7 +1747,7 @@
     {
       "path": "tooling/firmware/build-fd.sh",
       "old_sha256": "5a78111066ad65c760ecc31bdb4022cbce27608f25f0fe0cbb744fef99439f95",
-      "new_sha256": "98d6a7a79fa60a098b990f88d33a5967b36a475dd82165cdd019c00a80b12ddd",
+      "new_sha256": "e54a8f455ecfad7f2dd8bb1b017be3b49739478e7dc8beea7f184d71c17eef2d",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -3003,7 +3003,7 @@
     {
       "path": "tooling/linux/build-all-linux.sh",
       "old_sha256": "360f49a92ed94845d804e8f6d4f2b7efb073f81b815ae63c41d9abd3abd78269",
-      "new_sha256": "b752666e6e3a23b677f9ad9259befce02e64d9790428bd145403e23a7be95852",
+      "new_sha256": "bcd9479467f27489528c12489a23358c14e58e5c9ce2bb0df4e038f7444ffa21",
       "source": "public-main",
       "class": "A",
       "status": "committed"

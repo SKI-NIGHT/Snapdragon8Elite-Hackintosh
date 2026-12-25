@@ -28,6 +28,7 @@
 #   MACOS_SDK          Path to MacOSX*.sdk (default: auto-detect $TOOLCHAIN/sdks/MacOSX.sdk, else MacOSX26.1.sdk when present)
 #   REMOVE_AEA         1 (default) removes .aea archives once decrypted plain DMG matches pin
 #   PIANO_RAM_GB       Target tablet RAM tier: 24 (default), 16, 12, 8, or auto (universal 8/12/16/24 GiB)
+#   PIANO_MEM_MODE     adopted (default, HOB-FDT memory adoption) or standard (legacy window + region1 WC pool)
 #   PIANO_DATA_PERSIST 0 (default, volatile safe first boot) or 2 (persistent)
 #   PIANO_TOUCH_CALIBRATION  this unit's touch calibration JSON (the kexts step auto-detects it; BOE/CSOT screens need it)
 #   SUDO               sudo command prefix for APFS mount steps (default: sudo)
@@ -46,7 +47,7 @@ while [ $# -gt 0 ]; do
     --check) CHECK_ONLY=1; shift ;;
     --skip-npu) SKIP_NPU=1; shift ;;
     -h|--help)
-      sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
     *) STEPS+=("$1"); shift ;;
   esac
@@ -92,8 +93,8 @@ case "$PIANO_RAM_GB" in
   8) RAM_WINDOW=0x13fe00000 ;;
   *) echo "Error: PIANO_RAM_GB must be 24, 16, 12, 8, or auto (got $PIANO_RAM_GB)" >&2; exit 2 ;;
 esac
-# adopted (the reference hardware's 22 GiB HOB-FDT window) overrides the standard baseline above;
-# 12G keeps 0x200000000 in both modes (build-native-image.sh passes --memory-adoption for adopted).
+# adopted (HOB-FDT adopted window) overrides the standard baseline above across all tiers
+# (build-native-image.sh passes --memory-adoption for adopted; auto uses the 22 GiB ceiling and clamps at boot).
 if [ "$PIANO_MEM_MODE" = adopted ]; then
   case "$PIANO_RAM_GB" in
     24) RAM_WINDOW=0x57fe00000 ;;
@@ -201,7 +202,7 @@ step_kernel() {
 }
 
 step_fd() {
-  say "fd (UEFI FD with 21 GiB RAM window ceiling)"
+  say "fd (UEFI FD with 22 GiB universal RAM window ceiling)"
   run env "UNIXNU_RESEARCH=$RESEARCH" python3 scripts/fetch-pins.py
   run env "JOBS=$JOBS" bash tooling/firmware/build-fd.sh
 }
