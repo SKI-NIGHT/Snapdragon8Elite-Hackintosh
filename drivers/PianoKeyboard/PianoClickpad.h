@@ -17,8 +17,30 @@ struct ClickpadStats {
   uint32_t rightClicks = 0;
   uint32_t passthroughFrames = 0;
   uint32_t pointerDispatches = 0;
+  uint32_t releaseRetries = 0;
   uint32_t resets = 0;
 };
+
+namespace detail {
+template <typename T>
+struct IsBool {
+  static constexpr bool value = false;
+};
+template <>
+struct IsBool<bool> {
+  static constexpr bool value = true;
+};
+template <typename Dispatch>
+inline bool invokeDispatch(Dispatch &&dispatch, uint32_t mask)
+{
+  if constexpr (IsBool<decltype(dispatch(mask))>::value) {
+    return dispatch(mask);
+  } else {
+    dispatch(mask);
+    return true;
+  }
+}
+}  // namespace detail
 
 // Encodes a 7-byte Kind::pointer (kPointerDescriptor) HID input report carrying only the button mask.
 inline void encodeButtonReport(uint32_t mask, uint8_t out[kPointerBytes])
@@ -28,9 +50,9 @@ inline void encodeButtonReport(uint32_t mask, uint8_t out[kPointerBytes])
 }
 
 // Counts confident, actively touching fingers across an assembled logical WN8030 touchpad frame,
-// matching Wn8030Piano.h Pointer's resting-thumb (bottom fifth y >= kRestY while another finger is
-// above) and wide-separation (> 45 mm) rules so thumb-rest + index physical clicks register as Left.
-inline uint32_t countConfidentFingers(const mt2::TpFrame &f, bool restingThumb = true)
+// matching Wn8030Piano.h Pointer's resting-thumb (bottom fifth y >= kRestY after invertY while another finger
+// is above) and wide-separation (> 45 mm) rules so thumb-rest + index physical clicks register as Left.
+inline uint32_t countConfidentFingers(const mt2::TpFrame &f, bool restingThumb = true, bool invertY = false)
 {
   int32_t xs[mt2::TpFrame::kMaxSlots] = {};
   int32_t ys[mt2::TpFrame::kMaxSlots] = {};
@@ -38,8 +60,11 @@ inline uint32_t countConfidentFingers(const mt2::TpFrame &f, bool restingThumb =
   bool aboveRest = false;
   for (unsigned i = 0; i < f.count && i < mt2::TpFrame::kMaxSlots; ++i) {
     if (!f.c[i].tip || !f.c[i].confident) continue;
+    int32_t cy = f.c[i].y;
+    if (cy < 0) cy = 0;
+    if (cy > int32_t(kTouchYMax)) cy = int32_t(kTouchYMax);
     xs[seen] = f.c[i].x;
-    ys[seen] = f.c[i].y;
+    ys[seen] = invertY ? (int32_t(kTouchYMax) - cy) : cy;
     if (ys[seen] < int32_t(kRestY)) aboveRest = true;
     ++seen;
   }
@@ -62,14 +87,130 @@ inline uint32_t countConfidentFingers(const mt2::TpFrame &f, bool restingThumb =
   return confident;
 }
 
+// Holds active contact coordinates steady for 50 ms across mechanical clickpad press/release edges
+// (matching PointerConfig::pressSettleMs) so microswitch deflection does not slip the cursor,
+// while releasing immediately if the user deliberately drags beyond kBreakoutCounts (~3.5 mm).
+class PressSettler {
+ public:
+  static constexpr uint64_t kDefaultSettleUs = 50000ull;
+  static constexpr int32_t kBreakoutCounts = 120;
+
+  void configure(uint64_t settleUs) { settleUs_ = settleUs; }
+
+  void filter(mt2::TpFrame &f, uint64_t tsUs, uint32_t phys)
+  {
+    phys &= 3u;
+    if (phys != prevPhys_) {
+      prevPhys_ = phys;
+      clearAnchors();
+      if (settleUs_ > 0ull) {
+        settleUntilUs_ = tsUs + settleUs_;
+        active_ = true;
+        for (unsigned i = 0; i < f.count && i < mt2::TpFrame::kMaxSlots; ++i) {
+          if (!f.c[i].tip) continue;
+          anchors_[i] = {f.c[i].id, true, f.c[i].x, f.c[i].y};
+        }
+      } else {
+        active_ = false;
+      }
+      return;
+    }
+    if (!active_) return;
+    if (tsUs >= settleUntilUs_) {
+      active_ = false;
+      clearAnchors();
+      return;
+    }
+    bool frozeAny = false;
+    for (unsigned i = 0; i < f.count && i < mt2::TpFrame::kMaxSlots; ++i) {
+      if (!f.c[i].tip) continue;
+      Anchor *a = findAnchor(f.c[i].id);
+      if (!a) {
+        recordAnchor(f.c[i].id, f.c[i].x, f.c[i].y);
+        continue;
+      }
+      const int32_t dx = f.c[i].x >= a->x ? (f.c[i].x - a->x) : (a->x - f.c[i].x);
+      const int32_t dy = (f.c[i].y >= a->y ? (f.c[i].y - a->y) : (a->y - f.c[i].y)) * kYNum / kYDen;
+      if (dx + dy >= kBreakoutCounts) {
+        active_ = false;
+        clearAnchors();
+        return;
+      }
+      f.c[i].x = a->x;
+      f.c[i].y = a->y;
+      frozeAny = true;
+    }
+    if (frozeAny) ++settledFrames_;
+  }
+
+  void reset()
+  {
+    prevPhys_ = 0u;
+    settleUntilUs_ = 0ull;
+    active_ = false;
+    clearAnchors();
+  }
+
+  bool active() const { return active_; }
+  uint32_t settledFrames() const { return settledFrames_; }
+
+ private:
+  struct Anchor {
+    uint8_t id = 0;
+    bool valid = false;
+    int32_t x = 0, y = 0;
+  };
+  void clearAnchors()
+  {
+    for (unsigned i = 0; i < mt2::TpFrame::kMaxSlots; ++i) anchors_[i] = Anchor{};
+  }
+  Anchor *findAnchor(uint8_t id)
+  {
+    for (unsigned i = 0; i < mt2::TpFrame::kMaxSlots; ++i)
+      if (anchors_[i].valid && anchors_[i].id == id) return &anchors_[i];
+    return nullptr;
+  }
+  void recordAnchor(uint8_t id, int32_t x, int32_t y)
+  {
+    for (unsigned i = 0; i < mt2::TpFrame::kMaxSlots; ++i) {
+      if (!anchors_[i].valid) {
+        anchors_[i] = {id, true, x, y};
+        return;
+      }
+    }
+  }
+
+  uint64_t settleUs_ = kDefaultSettleUs;
+  uint64_t settleUntilUs_ = 0ull;
+  uint32_t prevPhys_ = 0u;
+  bool active_ = false;
+  Anchor anchors_[mt2::TpFrame::kMaxSlots] = {};
+  uint32_t settledFrames_ = 0u;
+};
+
 // Latches click separation on press edge so button transitions stay symmetric even if a runtime
 // toggle changes mid-drag or fingers lift while holding the mechanical clickpad button down.
+// Retries failed release dispatches so a transient companion HID failure cannot leave a button stuck.
 class Clickpad {
  public:
+  template <typename Dispatch>
+  bool retryRelease(Dispatch &&dispatch)
+  {
+    if (!releasePending_) return true;
+    ++stats_.pointerDispatches;
+    ++stats_.releaseRetries;
+    if (!detail::invokeDispatch(dispatch, 0u)) return false;
+    releasePending_ = false;
+    forwarded_ = 0u;
+    if (!pressed_) separate_ = false;
+    return true;
+  }
+
   template <typename Dispatch>
   uint32_t frame(uint32_t physical, uint32_t confidentFingers, bool enabled, Dispatch &&dispatch)
   {
     const uint32_t phys = physical & 3u;
+    if (releasePending_) (void)retryRelease(dispatch);
     if (!pressed_ && phys) separate_ = enabled;
     if (!separate_) {
       pressed_ = phys;
@@ -77,40 +218,61 @@ class Clickpad {
       return phys;
     }
     if (phys != pressed_) {
-      forwarded_ = (phys == 1u && confidentFingers >= 2u) ? 2u : phys;
-      if (forwarded_) ++stats_.separatedPresses;
-      if (forwarded_ == 2u) ++stats_.rightClicks;
+      const uint32_t nextMask = (phys == 1u && confidentFingers >= 2u) ? 2u : phys;
       ++stats_.pointerDispatches;
-      dispatch(forwarded_);
+      const bool ok = detail::invokeDispatch(dispatch, nextMask);
+      if (nextMask == 0u) {
+        if (ok) {
+          forwarded_ = 0u;
+          releasePending_ = false;
+        } else {
+          // Keep forwarded_ non-zero and retry release on subsequent frames/ticks.
+          releasePending_ = (forwarded_ != 0u);
+        }
+      } else if (ok) {
+        forwarded_ = nextMask;
+        releasePending_ = false;
+        ++stats_.separatedPresses;
+        if (forwarded_ == 2u) ++stats_.rightClicks;
+      } else {
+        forwarded_ = 0u;
+        releasePending_ = false;
+      }
       pressed_ = phys;
     }
-    if (!phys) separate_ = false;
+    if (!phys && !releasePending_) separate_ = false;
     return 0u;
   }
 
   template <typename Dispatch>
   void reset(Dispatch &&dispatch)
   {
-    const bool hadButton = forwarded_ != 0u;
+    const bool hadButton = forwarded_ != 0u || releasePending_;
     if (hadButton) {
       ++stats_.pointerDispatches;
-      dispatch(0u);
+      if (detail::invokeDispatch(dispatch, 0u)) {
+        forwarded_ = 0u;
+        releasePending_ = false;
+      } else {
+        releasePending_ = true;
+      }
     }
     if (pressed_ || hadButton || separate_) ++stats_.resets;
     pressed_ = 0u;
-    forwarded_ = 0u;
-    separate_ = false;
+    if (!releasePending_) separate_ = false;
   }
 
   uint32_t pressed() const { return pressed_; }
   uint32_t forwarded() const { return forwarded_; }
   bool separate() const { return separate_; }
+  bool releasePending() const { return releasePending_; }
   const ClickpadStats &stats() const { return stats_; }
 
  private:
   uint32_t pressed_ = 0u;
   uint32_t forwarded_ = 0u;
   bool separate_ = false;
+  bool releasePending_ = false;
   ClickpadStats stats_{};
 };
 

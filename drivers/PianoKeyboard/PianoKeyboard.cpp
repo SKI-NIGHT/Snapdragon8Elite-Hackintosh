@@ -738,6 +738,7 @@ class PianoKeyboard : public IOService {
   pianokeyboard::mt2::Mt2InputGuard fMtGuard;
   pianokeyboard::mt2::Mt2Encoder fMtEncoder;
   pianokeyboard::clickpad::Clickpad fClickpad;
+  pianokeyboard::clickpad::PressSettler fClickpadSettler;
   Keys fKeyFilter;
   Backlight fBacklight;
   PollPlan fPoll;
@@ -821,8 +822,9 @@ class PianoKeyboard : public IOService {
   bool sendCommand(uint8_t cmd, uint8_t value, const char *what);
   void authAnswer(const Report &r);
   IOReturn send(Kind kind, const uint8_t *bytes, unsigned length);
+  IOReturn sendWithTime(Kind kind, const uint8_t *bytes, unsigned length, uint64_t tsUs);
   bool deliverMt2Report(const uint8_t *bytes, uint32_t length, uint64_t tsUs);
-  IOReturn sendClickpadButton(uint32_t mask);
+  IOReturn sendClickpadButton(uint32_t mask, uint64_t tsUs = 0);
   void resetClickpad(const char *why);
   void deliverMt2Batch(const pianokeyboard::mt2::TpFrame *frames, unsigned count, uint64_t nowUs);
   void processTouchpadMt2(const Report &r, uint64_t frameUs, pianokeyboard::mt2::TpFrame *batch, unsigned &batchCount, unsigned cap);
@@ -1452,11 +1454,18 @@ static pianogpuboost::InputBoostSender gGpuBoost;   // zero-initialised: PianoA8
 
 IOReturn PianoKeyboard::send(Kind kind, const uint8_t *bytes, unsigned length)
 {
+  return sendWithTime(kind, bytes, length, 0ull);
+}
+
+IOReturn PianoKeyboard::sendWithTime(Kind kind, const uint8_t *bytes, unsigned length, uint64_t tsUs)
+{
   PianoKeyboardHID *hid = kind == Kind::keyboard ? fHid[0] : (kind == Kind::pointer ? fHid[2] : fHid[1]);
   if (!hid) return kIOReturnNotReady;
   gPerfInput.notify(kind == Kind::keyboard ? pianoperf::kKeyboard : pianoperf::kPointer);
   IOBufferMemoryDescriptor *report = IOBufferMemoryDescriptor::withBytes(bytes, length, kIODirectionNone);
-  const IOReturn rc = report ? hid->handleReport(report) : kIOReturnNoMemory;
+  const IOReturn rc = !report ? kIOReturnNoMemory
+                              : (tsUs ? hid->handleReportWithTime(absTimeForUs(tsUs), report, kIOHIDReportTypeInput, 0)
+                                      : hid->handleReport(report));
   OSSafeReleaseNULL(report);
   ++fSent;
   if (rc == kIOReturnSuccess) gGpuBoost.note();
@@ -1577,12 +1586,12 @@ bool PianoKeyboard::deliverMt2Report(const uint8_t *bytes, uint32_t length, uint
   return false;
 }
 
-IOReturn PianoKeyboard::sendClickpadButton(uint32_t mask)
+IOReturn PianoKeyboard::sendClickpadButton(uint32_t mask, uint64_t tsUs)
 {
   if (!fHid[2]) return kIOReturnNotReady;
   uint8_t ptr[kPointerBytes];
   pianokeyboard::clickpad::encodeButtonReport(mask, ptr);
-  const IOReturn rc = send(Kind::pointer, ptr, sizeof ptr);
+  const IOReturn rc = sendWithTime(Kind::pointer, ptr, sizeof ptr, tsUs);
   fClickpadLastErr = rc;
   if (rc != kIOReturnSuccess) ++fClickpadErrors;
   if (++fClickpadLogs <= 5 || rc != kIOReturnSuccess)
@@ -1592,10 +1601,12 @@ IOReturn PianoKeyboard::sendClickpadButton(uint32_t mask)
 
 void PianoKeyboard::resetClickpad(const char *why)
 {
-  const bool active = fClickpad.forwarded() != 0u;
+  const bool active = fClickpad.forwarded() != 0u || fClickpad.releasePending();
   fClickpadFallbackActive = false;
-  fClickpad.reset([this](uint32_t mask) { (void)sendClickpadButton(mask); });
-  if (active) note("clickpad: released button (%s)", why);
+  fClickpadSettler.reset();
+  const uint64_t t = nowUs();
+  fClickpad.reset([this, t](uint32_t mask) { return sendClickpadButton(mask, t) == kIOReturnSuccess; });
+  if (active) note("clickpad: released button (%s%s)", why, fClickpad.releasePending() ? "; retry pending" : "");
 }
 
 void PianoKeyboard::deliverMt2Batch(const pianokeyboard::mt2::TpFrame *frames, unsigned count, uint64_t nowUsVal)
@@ -1607,20 +1618,23 @@ void PianoKeyboard::deliverMt2Batch(const pianokeyboard::mt2::TpFrame *frames, u
   fMtPacer.pace(count, nowUsVal, tsUs);
   for (unsigned i = 0; i < count; ++i) {
     pianokeyboard::mt2::TpFrame mtFrame = frames[i];
+    const uint32_t phys = frames[i].buttons & 3u;
+    fClickpadSettler.filter(mtFrame, tsUs[i], phys);
     if (fHid[2]) {
-      const uint32_t phys = frames[i].buttons & 3u;
       if (phys && !fClickpad.pressed()) ++fClickpadRawPresses;
       const bool enabled = __atomic_load_n(&gClickpadMode, __ATOMIC_ACQUIRE) != 0u;
-      const uint32_t confident = pianokeyboard::clickpad::countConfidentFingers(frames[i], gArgs.resting != 0u);
+      const uint32_t confident = pianokeyboard::clickpad::countConfidentFingers(frames[i], gArgs.resting != 0u, (gArgs.invert & 2) != 0);
       const uint32_t prevPtr = fClickpad.stats().pointerDispatches;
       bool companionFailed = false;
-      const uint32_t mtMask = fClickpad.frame(phys, confident, enabled, [this, &companionFailed](uint32_t mask) {
-        if (sendClickpadButton(mask) != kIOReturnSuccess) {
+      const uint64_t reportUs = tsUs[i];
+      const uint32_t mtMask = fClickpad.frame(phys, confident, enabled, [this, reportUs, &companionFailed](uint32_t mask) {
+        if (sendClickpadButton(mask, reportUs) != kIOReturnSuccess) {
           companionFailed = true;
           if (mask != 0u) fClickpadFallbackActive = true;
-        } else if (mask != 0u) {
-          fClickpadFallbackActive = false;
+          return false;
         }
+        if (mask != 0u) fClickpadFallbackActive = false;
+        return true;
       });
       if (phys == 0u) fClickpadFallbackActive = false;
       if (companionFailed) ++fClickpadFallbacks;
@@ -1650,8 +1664,11 @@ void PianoKeyboard::tickMt2()
 {
   if (!gArgs.mt2) return;
   syncMt2Mode();
-  if (!mt2Enabled() || !fMtEncoder.needsTick()) return;
   const uint64_t t = nowUs();
+  if (fHid[2] && fClickpad.releasePending()) {
+    (void)fClickpad.retryRelease([this, t](uint32_t mask) { return sendClickpadButton(mask, t) == kIOReturnSuccess; });
+  }
+  if (!mt2Enabled() || !fMtEncoder.needsTick()) return;
   uint8_t rep[pianokeyboard::mt2::kMaxReportBytes] = {};
   const uint32_t len = fMtEncoder.tick(t, rep);
   if (len) {
@@ -2253,7 +2270,9 @@ void PianoKeyboard::serve()
     if (minute.wakes) fIrqWakesAtMinute = fIrqWakes;
     uint32_t waitMs = fPoll.waitMs(mode, fIrqLive && fPin.live(), fReadAgain, fConsecutiveErrors >= 50);
     if (gArgs.mt2 && fCover.running() && fHid[1] && fHid[1]->mt2Active()) {
-      if (fMtEncoder.needsTick()) {
+      if (fClickpad.releasePending() && waitMs > 8u) {
+        waitMs = 8u;
+      } else if (fMtEncoder.needsTick()) {
         const uint32_t mtWait = fMtEncoder.tickWaitMs(nowUs());
         if (mtWait && mtWait < waitMs) waitMs = mtWait;
       } else if (fMtEncoder.busy() && waitMs > 50u) {
