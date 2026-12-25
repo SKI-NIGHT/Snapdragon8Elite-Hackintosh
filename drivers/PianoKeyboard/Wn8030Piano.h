@@ -275,6 +275,34 @@ inline Vendor vendorKind(const Report &r, int *attached)
   default: return Vendor::other;
   }
 }
+
+// Preflights every unpacked report before any report in the frame is dispatched (atomic frame transaction, matching CoverFixture
+// and Project-SunUEFI PianoPogoReport.c): rejects corrupt touchpad counts (> 5) and truncated or checksum-bad attach messages.
+inline bool validFramePayloads(const Report *reports, unsigned count)
+{
+  for (unsigned i = 0; i < count; ++i) {
+    const Report &r = reports[i];
+    if (r.id == kIdTouchpad) {
+      if (r.bytes[kTouchpadBytes - 1] > 5u) return false;
+      continue;
+    }
+    int attached = -1;
+    if (vendorKind(r, &attached) == Vendor::attach) {
+      const unsigned size = r.bytes[5];
+      const unsigned checksum = 6u + size;
+      if (size < 4u || checksum >= r.length || sum8(r.bytes, checksum) != r.bytes[checksum]) return false;
+    }
+  }
+  return true;
+}
+
+// Exact 68-byte frame match for speculative-read deduplication (Project-SunUEFI PianoPogoService.c pattern, BSD-2-Clause-Patent).
+inline bool frameBytesEqual(const uint8_t a[kFrameBytes], const uint8_t b[kFrameBytes])
+{
+  for (unsigned i = 0; i < kFrameBytes; ++i)
+    if (a[i] != b[i]) return false;
+  return true;
+}
 // Whether a vendor message carries authentication material (the cover's UID, a challenge): never logged in full.
 inline bool authPayload(const Report &r)
 {

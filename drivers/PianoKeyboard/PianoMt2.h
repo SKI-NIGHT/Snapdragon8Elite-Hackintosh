@@ -94,15 +94,22 @@ inline bool shouldContinueBurst(bool frameHadReports, bool irqHigh, bool irqEdge
 
 class AdaptiveHalfBit {
  public:
+  static constexpr uint32_t kInitialRecoverStreak = 128u;
+  static constexpr uint32_t kMaxRecoveries = 3u;
+
   void configure(uint32_t initialUs, uint32_t fallbackUs = kHalfBitFallbackUs) {
     initial_ = initialUs ? initialUs : 1u;
     fallback_ = fallbackUs < initial_ ? initial_ : fallbackUs;
     current_ = initial_;
     fellBack_ = false;
     triggers_ = 0u;
+    healthyStreak_ = 0u;
+    recoveries_ = 0u;
+    recoverThreshold_ = kInitialRecoverStreak;
   }
   bool onRetry() {
     ++triggers_;
+    healthyStreak_ = 0u;
     if (current_ < fallback_) {
       current_ = fallback_;
       fellBack_ = true;
@@ -110,10 +117,22 @@ class AdaptiveHalfBit {
     }
     return false;
   }
+  // Restores initial half-bit timing after sustained healthy reads with exponential backoff (bounded retries).
+  bool onHealthy() {
+    if (current_ <= initial_ || recoveries_ >= kMaxRecoveries) return false;
+    if (++healthyStreak_ < recoverThreshold_) return false;
+    healthyStreak_ = 0u;
+    current_ = initial_;
+    fellBack_ = false;
+    ++recoveries_;
+    recoverThreshold_ *= 4u;
+    return true;
+  }
   uint32_t currentUs() const { return current_; }
   uint32_t initialUs() const { return initial_; }
   bool fellBack() const { return fellBack_; }
   uint32_t triggers() const { return triggers_; }
+  uint32_t recoveries() const { return recoveries_; }
 
  private:
   uint32_t initial_ = kHalfBitDefaultUs;
@@ -121,6 +140,9 @@ class AdaptiveHalfBit {
   uint32_t current_ = kHalfBitDefaultUs;
   bool fellBack_ = false;
   uint32_t triggers_ = 0u;
+  uint32_t healthyStreak_ = 0u;
+  uint32_t recoveries_ = 0u;
+  uint32_t recoverThreshold_ = kInitialRecoverStreak;
 };
 
 constexpr uint8_t kStageMake = 3u, kStageTouch = 4u, kStageBreak = 5u, kStageOut = 7u;
@@ -319,18 +341,41 @@ struct TpFrame {
 class TpAssembler {
  public:
   static constexpr uint64_t kTailTimeoutUs = 15000ull;
+  static constexpr uint8_t kMaxContacts = 5u;
 
   // Feeds one 27-byte 0x19 packet. Returns true when a complete logical TpFrame is ready in `out`.
   bool feed(const uint8_t *tp, uint64_t nowUs, TpFrame &out) {
     if (!tp) return false;
+    bool expiredNow = false;
     if (expectTail_ && nowUs > headUs_ && (nowUs - headUs_) > kTailTimeoutUs) {
       ++expiredTails_;
       expectTail_ = false;
+      expiredNow = true;
     }
     const uint8_t cnt = tp[26];
     const uint8_t btns = tp[1] & 3u;
+    if (cnt > kMaxContacts) {
+      ++invalidCounts_;
+      if (expectTail_) ++droppedTails_;
+      expectTail_ = false;
+      pending_ = TpFrame{};
+      return false;
+    }
     if (cnt == 0u) {
+      const bool hasSlots = hasAnySlotData(tp, kFingers);
       if (expectTail_) {
+        if (!hasSlots) {
+          // All-zero contact slots mean a genuine all-fingers-up lift after a lost continuation tail:
+          // do not resurrect stale head contacts or latch old button bits.
+          ++droppedTails_;
+          expectTail_ = false;
+          pending_ = TpFrame{};
+          out = TpFrame{};
+          out.buttons = btns;
+          out.count = 0u;
+          out.timeUs = nowUs;
+          return true;
+        }
         const unsigned tailSlots = pending_.count > 3u ? (pending_.count - 3u) : 0u;
         for (unsigned s = 0; s < tailSlots && s < kFingers; ++s)
           pending_.c[3u + s] = decodeSlot(tp + 2u + 8u * s);
@@ -340,6 +385,10 @@ class TpAssembler {
         ++assembledMulti_;
         out = pending_;
         return true;
+      }
+      if (expiredNow && hasSlots) {
+        // A late continuation tail arrived past kTailTimeoutUs: drop it instead of forging an all-up lift.
+        return false;
       }
       out = TpFrame{};
       out.buttons = btns;
@@ -363,7 +412,7 @@ class TpAssembler {
     if (expectTail_) ++droppedTails_;
     pending_ = TpFrame{};
     pending_.buttons = btns;
-    pending_.count = cnt > TpFrame::kMaxSlots ? TpFrame::kMaxSlots : cnt;
+    pending_.count = cnt;
     pending_.timeUs = nowUs;
     for (unsigned s = 0; s < kFingers; ++s) pending_.c[s] = decodeSlot(tp + 2u + 8u * s);
     expectTail_ = true;
@@ -381,8 +430,15 @@ class TpAssembler {
   uint32_t assembledMulti() const { return assembledMulti_; }
   uint32_t droppedTails() const { return droppedTails_; }
   uint32_t expiredTails() const { return expiredTails_; }
+  uint32_t invalidCounts() const { return invalidCounts_; }
 
  private:
+  static bool hasAnySlotData(const uint8_t *tp, unsigned slots) {
+    for (unsigned i = 0; i < slots * 8u; ++i)
+      if (tp[2u + i] != 0u) return true;
+    return false;
+  }
+
   static TpContact decodeSlot(const uint8_t *p) {
     TpContact c;
     c.tip = (p[0] & 1u) != 0u;
@@ -397,7 +453,7 @@ class TpAssembler {
   TpFrame pending_ = {};
   uint64_t headUs_ = 0;
   bool expectTail_ = false;
-  uint32_t assembledMulti_ = 0, droppedTails_ = 0, expiredTails_ = 0;
+  uint32_t assembledMulti_ = 0, droppedTails_ = 0, expiredTails_ = 0, invalidCounts_ = 0;
 };
 
 class TpPacer {
