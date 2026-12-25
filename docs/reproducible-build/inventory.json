@@ -82,7 +82,7 @@
       "id": "kernel.src.NativeAdrenoVm.cpp",
       "category": "kernel",
       "path": "drivers/PianoA830/adreno830/NativeAdrenoVm.cpp",
-      "sha256": "2f922e71d4b2e5f0c3bd58777535fbdf7b0a0df98e7fe0ba01260ae3c07b90f0",
+      "sha256": "c7176c45a7b1410db65d1514a8fad6c1256c2769d253bf1aee13f128859becc7",
       "origin": "upstream lenzhang/UniXNU-xiaomipad8pro@5ba8df86 (absorbed into first-party tree)",
       "class": "A",
       "status": "committed",
@@ -933,7 +933,7 @@
       "id": "test.kernel.run-host-tests.py",
       "category": "test",
       "path": "drivers/PianoA830/adreno830/tests/run-host-tests.py",
-      "sha256": "12eb14e140a1e3669e61f4bf00ad46e6f61fd2d3ebdd1be53a15af4f48a29153",
+      "sha256": "641f6085aee644af6760c5536b1ee230679a61f3f0abc26da4c8591b13390dfb",
       "previous_sha256": "439d91122e587d6e3be5b7f19463db4bd182188505a5f03cfb8c6092e374eed6",
       "origin": "fix14-21g restore (metal-phase2). Owner: Lead.",
       "class": "A",
@@ -1148,7 +1148,7 @@
       "id": "header.kernel.NativeAdrenoVm.h",
       "category": "header",
       "path": "drivers/PianoA830/adreno830/NativeAdrenoVm.h",
-      "sha256": "8d8ddd7c94c7f748a8e61e452007dda2affe567dae99aeb32bab00c424a3c03b",
+      "sha256": "a235e3901a45bdf412281f3d0e89dd3a320b94797060f8ce1e9242ab6a70c2f9",
       "previous_sha256": "9950799a89cf1153a970f6ece9e0bd37586597e4e984d0e9aa619fb1f255734d",
       "origin": "fix14-21g baseline + Round 5 rebase + RB-1..RB-4 + RB5c (2026-12-20)",
       "class": "A",
@@ -2723,7 +2723,7 @@
     {
       "path": "drivers/PianoA830/adreno830/NativeAdrenoUserClient.cpp",
       "old_sha256": "a4c97f6fd0f1e6a099c2dd616a85522411caf49ab0a7f0f11eed925aa3c99b31",
-      "new_sha256": "d791dccfae54143c93e6aa7789db5ecca9c8422860dd002898ade3e8424b37a0",
+      "new_sha256": "6ffa79654b6c1c1f10adedc557fce51221bbacb1ebbf81b107dcf66939aeab3f",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -2739,7 +2739,7 @@
     {
       "path": "drivers/PianoA830/adreno830/NativeAdrenoVm.cpp",
       "old_sha256": "53a93297282c07dd16853e721bdad3942cb22cfe700e00323a4294aeaba0b458",
-      "new_sha256": "2f922e71d4b2e5f0c3bd58777535fbdf7b0a0df98e7fe0ba01260ae3c07b90f0",
+      "new_sha256": "c7176c45a7b1410db65d1514a8fad6c1256c2769d253bf1aee13f128859becc7",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -2747,7 +2747,7 @@
     {
       "path": "drivers/PianoA830/adreno830/NativeAdrenoVm.h",
       "old_sha256": "ead18060b91dc840d8abd2744e03f17c3f6b6f7c49082f3b2681ec15e9ba8e09",
-      "new_sha256": "8d8ddd7c94c7f748a8e61e452007dda2affe567dae99aeb32bab00c424a3c03b",
+      "new_sha256": "a235e3901a45bdf412281f3d0e89dd3a320b94797060f8ce1e9242ab6a70c2f9",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -2755,7 +2755,7 @@
     {
       "path": "drivers/PianoA830/adreno830/tests/run-host-tests.py",
       "old_sha256": "c3a61b1db374e7a555e2ab5a0a147f3d5171e38e139faabd7f0e1a5bac3e118f",
-      "new_sha256": "12eb14e140a1e3669e61f4bf00ad46e6f61fd2d3ebdd1be53a15af4f48a29153",
+      "new_sha256": "641f6085aee644af6760c5536b1ee230679a61f3f0abc26da4c8591b13390dfb",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -2779,7 +2779,7 @@
     {
       "path": "drivers/PianoA830/board/PianoA830.cpp",
       "old_sha256": "611290d34fc8c098b78de14de5e3584115a6a9fb9529ff233e6d0d5b6aa95f58",
-      "new_sha256": "1350c10da214eeef41e9991829beae181b44b7eab46ec99f04b544ca57904b97",
+      "new_sha256": "93075b7f9429f1a230053a161e3746b26bc6262711c9f1f2e800c1df2cb4ba21",
       "source": "public-main",
       "class": "A",
       "status": "committed"
