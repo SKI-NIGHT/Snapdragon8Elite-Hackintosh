@@ -735,6 +735,7 @@ class PianoKeyboard : public IOService {
   Pointer fPointer;
   pianokeyboard::mt2::TpAssembler fMtAssembler;
   pianokeyboard::mt2::TpPacer fMtPacer;
+  pianokeyboard::mt2::Mt2InputGuard fMtGuard;
   pianokeyboard::mt2::Mt2Encoder fMtEncoder;
   pianokeyboard::clickpad::Clickpad fClickpad;
   Keys fKeyFilter;
@@ -772,7 +773,7 @@ class PianoKeyboard : public IOService {
   bool fClickpadFallbackActive = false;
   bool fServePrioElevated = false;
   bool fQuiesceLogged = false;
-  uint32_t fMtContactFrames = 0, fMtLastRawLen = 0, fMtLastReportLen = 0;
+  uint32_t fMtContactFrames = 0, fMtCoalesced = 0, fMtLastRawLen = 0, fMtLastReportLen = 0;
   uint64_t fMtTelemetryNextMs = 0;
   uint8_t fMtLastRaw[kTouchpadBytes] = {};
   uint8_t fMtLastReport[pianokeyboard::mt2::kMaxReportBytes] = {};
@@ -814,7 +815,7 @@ class PianoKeyboard : public IOService {
   void armIrq();
   bool publish();
   void serve();
-  bool readFrame(bool speculative = false);
+  bool readFrame(bool speculative = false, pianokeyboard::mt2::TpFrame *mtBatch = nullptr, unsigned *mtBatchCount = nullptr, unsigned mtBatchCap = 0);
   void dispatch(const Report &r);
   void coverAttached(bool on, const char *why);
   bool sendCommand(uint8_t cmd, uint8_t value, const char *what);
@@ -895,6 +896,7 @@ bool PianoKeyboard::start(IOService *provider)
   if (gArgs.tapVeto) pc.tapVeto = screenVeto;
   fPointer.configure(pc);
   fMtEncoder.configure((gArgs.invert & 1) != 0, (gArgs.invert & 2) != 0, gArgs.mt2Scale);
+  fMtGuard.configure(gArgs.typing, gArgs.resting != 0, (gArgs.invert & 2) != 0, gArgs.tapVeto ? screenVeto : nullptr, nullptr);
   fMtPacer.configure(gArgs.intervalUs);
   fHalfBit.configure(gArgs.halfUs, pianokeyboard::mt2::kHalfBitFallbackUs);
   setProperty(kIOHIDBuiltInKey, kOSBooleanTrue);
@@ -1599,6 +1601,7 @@ void PianoKeyboard::resetClickpad(const char *why)
 void PianoKeyboard::deliverMt2Batch(const pianokeyboard::mt2::TpFrame *frames, unsigned count, uint64_t nowUsVal)
 {
   if (!count || !mt2Enabled()) return;
+  if (count > 1u) fMtCoalesced += count - 1u;
   uint64_t tsUs[24] = {};
   if (count > 24) count = 24;
   fMtPacer.pace(count, nowUsVal, tsUs);
@@ -1645,7 +1648,9 @@ void PianoKeyboard::deliverMt2Batch(const pianokeyboard::mt2::TpFrame *frames, u
 
 void PianoKeyboard::tickMt2()
 {
-  if (!gArgs.mt2 || !mt2Enabled() || !fMtEncoder.needsTick()) return;
+  if (!gArgs.mt2) return;
+  syncMt2Mode();
+  if (!mt2Enabled() || !fMtEncoder.needsTick()) return;
   const uint64_t t = nowUs();
   uint8_t rep[pianokeyboard::mt2::kMaxReportBytes] = {};
   const uint32_t len = fMtEncoder.tick(t, rep);
@@ -1658,6 +1663,7 @@ void PianoKeyboard::tickMt2()
 void PianoKeyboard::releaseMt2()
 {
   fMtAssembler.reset();
+  fMtGuard.reset();
   resetClickpad("releaseMt2");
   PianoKeyboardHID *hid = fHid[1];
   if (hid && hid->mt2Active()) {
@@ -1798,12 +1804,13 @@ void PianoKeyboard::coverAttached(bool on, const char *why)
   fKeepaliveMs = nowMs() + 12000;
 }
 
-bool PianoKeyboard::readFrame(bool speculative)
+bool PianoKeyboard::readFrame(bool speculative, pianokeyboard::mt2::TpFrame *mtBatchOut, unsigned *mtBatchOutCount, unsigned mtBatchOutCap)
 {
   if (fI2cRecovery.isQuiesced()) return false;
   const uint8_t reg = kRegRuntime;
   ++fReads;
   const uint64_t now = nowMs();
+  const uint64_t frameUs = nowUs();   // captured before I2C transfer/retries so wire latency does not distort inter-frame dt
   fLastReadMs = now;
   I2c r = I2c::ok;
   for (unsigned attempt = 0; attempt <= fI2cRecovery.config().maxTransferRetries; ++attempt) {
@@ -1825,6 +1832,7 @@ bool PianoKeyboard::readFrame(bool speculative)
     if (++fConsecutiveErrors <= 5 || fReadErrors % 100 == 0) note("frame read %u: %s (%u errors)", fReads, i2cName(r), fReadErrors);
     if (r == I2c::busBusy || r == I2c::stretchTimeout) (void)fBus.recover();
     fMtAssembler.reset();
+    fMtEncoder.notePacketLoss(frameUs);
     handleI2cRecovery(now);
     return false;
   }
@@ -1879,23 +1887,26 @@ bool PianoKeyboard::readFrame(bool speculative)
   // structural error, trailer checksum mismatch, or invalid sub-report payload, and reset any in-flight tail.
   if (f != Frame::reports || !sumOk || !payloadsOk) {
     fMtAssembler.reset();
+    fMtEncoder.notePacketLoss(frameUs);
     return false;
   }
   memcpy(fLastGoodFrame, fFrame, kFrameBytes);
   fHaveLastGoodFrame = true;
   ++fFrames;
-  pianokeyboard::mt2::TpFrame mtBatch[24] = {};
-  unsigned mtBatchCount = 0;
-  const uint64_t frameUs = nowUs();
+  pianokeyboard::mt2::TpFrame localBatch[24] = {};
+  unsigned localCount = 0;
+  pianokeyboard::mt2::TpFrame *batch = mtBatchOut ? mtBatchOut : localBatch;
+  unsigned *batchCount = (mtBatchOut && mtBatchOutCount) ? mtBatchOutCount : &localCount;
+  const unsigned batchCap = mtBatchOut ? mtBatchOutCap : 24u;
   for (unsigned i = 0; i < count; ++i) {
     if (fDrainingUnblank && reports[i].id == kIdTouchpad) continue;
     if (gArgs.mt2 && reports[i].id == kIdTouchpad) {
-      processTouchpadMt2(reports[i], frameUs, mtBatch, mtBatchCount, 24);
+      processTouchpadMt2(reports[i], frameUs, batch, *batchCount, batchCap);
       continue;
     }
     dispatch(reports[i]);
   }
-  if (mtBatchCount) deliverMt2Batch(mtBatch, mtBatchCount, frameUs);
+  if (!mtBatchOut && localCount) deliverMt2Batch(localBatch, localCount, frameUs);
   return true;
 }
 
@@ -1944,6 +1955,7 @@ void PianoKeyboard::processTouchpadMt2(const Report &r, uint64_t frameUs, pianok
     }
     return;
   }
+  fMtGuard.filter(frame, now);
   if (frame.count) {
     ++fMtContactFrames;
     const auto &c0 = frame.c[0];
@@ -1969,7 +1981,10 @@ void PianoKeyboard::dispatch(const Report &r)
     const uint64_t now = nowMs();
     const bool rollover = fKeyFilter.filter(r.bytes, out);
     if (!rollover) {
-      if (Keys::newKey(fLastKeys, r.bytes)) fPointer.keyTyped(now);   // the typing guard
+      if (Keys::newKey(fLastKeys, r.bytes)) {
+        fPointer.keyTyped(now);   // the typing guard
+        fMtGuard.keyTyped(now);
+      }
       if (pianobacklight::keysEnabled()) pianobacklight::step(fBrightness.keyboard(r.bytes), "the cover");   // raw usages
       memcpy(fLastKeys, r.bytes, kKeyboardBytes);
     }
@@ -2166,18 +2181,22 @@ void PianoKeyboard::serve()
       const bool firstSpeculative = !edge && !levelDue && !fReadAgain;
       fReadAgain = false;
       bool gotReport = false;
-      while (readFrame(burst == 0 && firstSpeculative)) {
+      pianokeyboard::mt2::TpFrame burstMt[24] = {};
+      unsigned burstMtCount = 0;
+      while (readFrame(burst == 0 && firstSpeculative, burstMt, &burstMtCount, 24u)) {
         gotReport = true;
         const bool more = (rd32(pinVa(kIrq) + kIntrStatus) & 1) != 0;
         if (more) wr32(pinVa(kIrq) + kIntrStatus, 0);
         // gpio97 rests HIGH at idle and pulses LOW-then-HIGH per frame; pass !level(kIrq) (active-low).
         if (!pianokeyboard::mt2::shouldContinueBurst(true, !level(kIrq), more, gArgs.mt2 && fMtAssembler.expectingTail())) break;
         const unsigned limit = (gArgs.mt2 && fMtAssembler.expectingTail()) ? 3u : 2u;
-        if (++burst >= limit) {
+        if (++burst >= limit || burstMtCount >= 22u) {
           fReadAgain = true;
           break;
         }
       }
+      // Pace the entire burst together so back-to-back I2C reads backward-anchor at ~8 ms instead of 2 ms spikes.
+      if (burstMtCount) deliverMt2Batch(burstMt, burstMtCount, burstMt[burstMtCount - 1u].timeUs);
       if (gotReport) fPoll.activity(now);   // reports came
     }
     if (fCover.running()) tickMt2();
