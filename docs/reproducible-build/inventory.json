@@ -1618,8 +1618,8 @@
     },
     {
       "path": "drivers/PianoKeyboard/tests/keyboard_host.cpp",
-      "old_sha256": "edc206970881361986f29772156879f41bff803c4e14f6903c3fed283fa75760",
-      "new_sha256": "99ef95be5a5d8c7a62c94ed3a530d7214473817da457c7d39e863e960f2c9245",
+      "old_sha256": "99ef95be5a5d8c7a62c94ed3a530d7214473817da457c7d39e863e960f2c9245",
+      "new_sha256": "270760ad4e5315a5af64946571ff13b4127c5808a8e8454cf46004f61a82d4ad",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"

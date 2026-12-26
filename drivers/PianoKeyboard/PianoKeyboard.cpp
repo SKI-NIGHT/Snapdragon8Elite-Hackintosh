@@ -816,7 +816,7 @@ class PianoKeyboard : public IOService {
   void armIrq();
   bool publish();
   void serve();
-  bool readFrame(bool speculative = false, pianokeyboard::mt2::TpFrame *mtBatch = nullptr, unsigned *mtBatchCount = nullptr, unsigned mtBatchCap = 0, uint64_t *lossUsOut = nullptr);
+  bool readFrame(bool speculative = false);
   void dispatch(const Report &r);
   void coverAttached(bool on, const char *why);
   bool sendCommand(uint8_t cmd, uint8_t value, const char *what);
@@ -1621,6 +1621,7 @@ void PianoKeyboard::deliverMt2Batch(const pianokeyboard::mt2::TpFrame *frames, u
 {
   if (!count || !mt2Enabled()) return;
   if (count > 24) count = 24;
+  // Counts intra-frame multi-report packets (WN8030 can pack 2x 0x19 reports in one 68B I2C read; 0 ms driver hold).
   if (count > 1u) fMtCoalesced += count - 1u;
   uint64_t tsUs[24] = {};
   fMtPacer.pace(count, nowUsVal, tsUs);
@@ -1829,13 +1830,12 @@ void PianoKeyboard::coverAttached(bool on, const char *why)
   fKeepaliveMs = nowMs() + 12000;
 }
 
-bool PianoKeyboard::readFrame(bool speculative, pianokeyboard::mt2::TpFrame *mtBatchOut, unsigned *mtBatchOutCount, unsigned mtBatchOutCap, uint64_t *lossUsOut)
+bool PianoKeyboard::readFrame(bool speculative)
 {
   if (fI2cRecovery.isQuiesced()) return false;
   const uint8_t reg = kRegRuntime;
   ++fReads;
   const uint64_t now = nowMs();
-  const uint64_t frameUs = nowUs();   // captured before I2C transfer/retries so wire latency does not distort inter-frame dt
   fLastReadMs = now;
   I2c r = I2c::ok;
   for (unsigned attempt = 0; attempt <= fI2cRecovery.config().maxTransferRetries; ++attempt) {
@@ -1857,8 +1857,7 @@ bool PianoKeyboard::readFrame(bool speculative, pianokeyboard::mt2::TpFrame *mtB
     if (++fConsecutiveErrors <= 5 || fReadErrors % 100 == 0) note("frame read %u: %s (%u errors)", fReads, i2cName(r), fReadErrors);
     if (r == I2c::busBusy || r == I2c::stretchTimeout) (void)fBus.recover();
     fMtAssembler.reset();
-    if (lossUsOut) *lossUsOut = frameUs;
-    else fMtEncoder.notePacketLoss(frameUs);
+    fMtEncoder.notePacketLoss(nowUs());
     handleI2cRecovery(now);
     return false;
   }
@@ -1909,8 +1908,7 @@ bool PianoKeyboard::readFrame(bool speculative, pianokeyboard::mt2::TpFrame *mtB
   if (f != Frame::reports || !sumOk || !payloadsOk) {
     fHalfBit.resetHealthyStreak();
     fMtAssembler.reset();
-    if (lossUsOut) *lossUsOut = frameUs;
-    else fMtEncoder.notePacketLoss(frameUs);
+    fMtEncoder.notePacketLoss(nowUs());
     return false;
   }
   if (fHalfBit.onHealthy()) {
@@ -1921,20 +1919,19 @@ bool PianoKeyboard::readFrame(bool speculative, pianokeyboard::mt2::TpFrame *mtB
   memcpy(fLastGoodFrame, fFrame, kFrameBytes);
   fHaveLastGoodFrame = true;
   ++fFrames;
-  pianokeyboard::mt2::TpFrame localBatch[24] = {};
-  unsigned localCount = 0;
-  pianokeyboard::mt2::TpFrame *batch = mtBatchOut ? mtBatchOut : localBatch;
-  unsigned *batchCount = (mtBatchOut && mtBatchOutCount) ? mtBatchOutCount : &localCount;
-  const unsigned batchCap = mtBatchOut ? mtBatchOutCap : 24u;
+  // Sample live wall-clock time post-I2C and deliver this 68B packet immediately (zero cross-read holding latency).
+  const uint64_t frameUs = nowUs();
+  pianokeyboard::mt2::TpFrame mtBatch[24] = {};
+  unsigned mtBatchCount = 0;
   for (unsigned i = 0; i < count; ++i) {
     if (fDrainingUnblank && reports[i].id == kIdTouchpad) continue;
     if (gArgs.mt2 && reports[i].id == kIdTouchpad) {
-      processTouchpadMt2(reports[i], frameUs, batch, *batchCount, batchCap);
+      processTouchpadMt2(reports[i], frameUs, mtBatch, mtBatchCount, 24u);
       continue;
     }
     dispatch(reports[i]);
   }
-  if (!mtBatchOut && localCount) deliverMt2Batch(localBatch, localCount, frameUs);
+  if (mtBatchCount) deliverMt2Batch(mtBatch, mtBatchCount, frameUs);
   return true;
 }
 
@@ -2209,25 +2206,18 @@ void PianoKeyboard::serve()
       const bool firstSpeculative = !edge && !levelDue && !fReadAgain;
       fReadAgain = false;
       bool gotReport = false;
-      pianokeyboard::mt2::TpFrame burstMt[24] = {};
-      unsigned burstMtCount = 0;
-      uint64_t burstLostUs = 0;
-      while (readFrame(burst == 0 && firstSpeculative, burstMt, &burstMtCount, 24u, &burstLostUs)) {
+      while (readFrame(burst == 0 && firstSpeculative)) {
         gotReport = true;
         const bool more = (rd32(pinVa(kIrq) + kIntrStatus) & 1) != 0;
         if (more) wr32(pinVa(kIrq) + kIntrStatus, 0);
         // gpio97 rests HIGH at idle and pulses LOW-then-HIGH per frame; pass !level(kIrq) (active-low).
         if (!pianokeyboard::mt2::shouldContinueBurst(true, !level(kIrq), more, gArgs.mt2 && fMtAssembler.expectingTail())) break;
         const unsigned limit = (gArgs.mt2 && fMtAssembler.expectingTail()) ? 3u : 2u;
-        if (++burst >= limit || burstMtCount >= 22u) {
+        if (++burst >= limit) {
           fReadAgain = true;
           break;
         }
       }
-      // Pace the entire burst together so back-to-back I2C reads backward-anchor at ~8 ms instead of 2 ms spikes.
-      if (burstMtCount) deliverMt2Batch(burstMt, burstMtCount, burstMt[burstMtCount - 1u].timeUs);
-      // Arm stuck-down watchdog after flushing pre-loss buffered frames so encodeFrame() does not clear lossArmed_.
-      if (burstLostUs) fMtEncoder.notePacketLoss(burstLostUs);
       if (gotReport) fPoll.activity(now);   // reports came
     }
     if (fCover.running()) tickMt2();

@@ -574,8 +574,12 @@ class Mt2InputGuard {
       if (entries_[i].active && !present[i]) entries_[i] = Entry{};
 
     if (pressed) {
-      for (unsigned i = 0; i < kMaxEntries; ++i)
-        if (entries_[i].active) entries_[i].suppressed = false;
+      for (unsigned i = 0; i < kMaxEntries; ++i) {
+        if (entries_[i].active) {
+          entries_[i].suppressed = false;
+          entries_[i].typingHeld = false;
+        }
+      }
     }
 
     unsigned outCount = 0u;
@@ -594,6 +598,7 @@ class Mt2InputGuard {
           e->downY = oy;
           if (!pressed && typingMs_ && typed_ && nowMs >= lastKeyMs_ && (nowMs - lastKeyMs_) < typingMs_) {
             e->suppressed = true;
+            e->typingHeld = true;
             ++typingSuppressed_;
           } else if (!pressed && tapVeto_ && tapVeto_(tapVetoCtx_, 0u)) {
             e->suppressed = true;
@@ -609,9 +614,16 @@ class Mt2InputGuard {
       } else if (!pressed) {
         const int32_t dx = c.x >= e->downX ? (c.x - e->downX) : (e->downX - c.x);
         const int32_t dy = oy >= e->downY ? (oy - e->downY) : (e->downY - oy);
+        // Once the typing window has elapsed, let deliberate finger glides wake smoothly instead of feeling stuck.
+        if (e->typingHeld && (!typed_ || nowMs < lastKeyMs_ || (nowMs - lastKeyMs_) >= typingMs_) &&
+            (dx > kRestWakeMove || dy > kRestWakeMove)) {
+          e->suppressed = false;
+          e->typingHeld = false;
+        }
         if (e->resting) {
           if (oy < kRestY - kRestHysteresis || dx > kRestWakeMove || dy > kRestWakeMove) e->resting = false;
-        } else if (restingThumb_ && c.confident && oy >= kRestY && dx <= kRestStayMove && dy <= kRestStayMove &&
+        } else if (!e->suppressed && restingThumb_ && c.confident && oy >= kRestY &&
+                   dx <= kRestStayMove && dy <= kRestStayMove &&
                    restThumbQualifies(f, c.id, c.x, oy)) {
           e->resting = true;
           ++restingSuppressed_;
@@ -638,6 +650,7 @@ class Mt2InputGuard {
     uint8_t id = 0;
     bool active = false;
     bool suppressed = false;
+    bool typingHeld = false;
     bool resting = false;
     int32_t downX = 0, downY = 0;
   };

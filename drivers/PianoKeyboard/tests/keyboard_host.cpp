@@ -2059,6 +2059,21 @@ static void testTrackpadDriftRegressions()
     gf.c[0] = {10, true, true, true, 1500, 900};
     guard.filter(gf, 1060ull);
     CHECK(gf.count == 1u);
+    // Deliberate finger glide wakes smoothly once typingMs window elapses (avoids sticky post-typing stall).
+    guard.keyTyped(1100ull);
+    gf.buttons = 0u;
+    gf.count = 1u;
+    gf.c[0] = {18, true, false, true, 1500, 900};
+    guard.filter(gf, 1150ull);
+    CHECK(gf.count == 0u);
+    gf.count = 1u;
+    gf.c[0] = {18, true, false, true, 1540, 900};  // small jitter inside typing window stays suppressed
+    guard.filter(gf, 1250ull);
+    CHECK(gf.count == 0u);
+    gf.count = 1u;
+    gf.c[0] = {18, true, false, true, 1700, 900};  // > kRestWakeMove after 1100+250 ms wakes cleanly
+    guard.filter(gf, 1360ull);
+    CHECK(gf.count == 1u);
     // Resting thumb (>= 12 mm separated from navigating finger above kRestY) stays excluded even if index crosses kRestY.
     gf.buttons = 0u;
     gf.count = 2u;
