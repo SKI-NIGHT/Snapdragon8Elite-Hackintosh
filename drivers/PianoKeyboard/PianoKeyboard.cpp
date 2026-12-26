@@ -735,10 +735,8 @@ class PianoKeyboard : public IOService {
   Pointer fPointer;
   pianokeyboard::mt2::TpAssembler fMtAssembler;
   pianokeyboard::mt2::TpPacer fMtPacer;
-  pianokeyboard::mt2::Mt2InputGuard fMtGuard;
   pianokeyboard::mt2::Mt2Encoder fMtEncoder;
   pianokeyboard::clickpad::Clickpad fClickpad;
-  pianokeyboard::clickpad::PressSettler fClickpadSettler;
   Keys fKeyFilter;
   Backlight fBacklight;
   PollPlan fPoll;
@@ -898,7 +896,6 @@ bool PianoKeyboard::start(IOService *provider)
   if (gArgs.tapVeto) pc.tapVeto = screenVeto;
   fPointer.configure(pc);
   fMtEncoder.configure((gArgs.invert & 1) != 0, (gArgs.invert & 2) != 0, gArgs.mt2Scale);
-  fMtGuard.configure(gArgs.typing, gArgs.resting != 0, (gArgs.invert & 2) != 0, gArgs.tapVeto ? screenVeto : nullptr, nullptr);
   fMtPacer.configure(gArgs.intervalUs);
   fHalfBit.configure(gArgs.halfUs, pianokeyboard::mt2::kHalfBitFallbackUs);
   setProperty(kIOHIDBuiltInKey, kOSBooleanTrue);
@@ -1506,8 +1503,6 @@ void PianoKeyboard::publishMt2Telemetry()
     setProperty("piano-keyboard-mt-oor", uint64_t(st.oorDropped), 32);
     setProperty("piano-keyboard-mt-watchdog", uint64_t(st.watchdogReleases), 32);
     setProperty("piano-keyboard-mt-invalid-cnt", uint64_t(fMtAssembler.invalidCounts()), 32);
-    setProperty("piano-keyboard-mt-guard-suppressed",
-                uint64_t(fMtGuard.typingSuppressed() + fMtGuard.restingSuppressed() + fMtGuard.vetoSuppressed()), 32);
     setProperty("piano-keyboard-mt-last-ts", uint64_t(fMtEncoder.lastTs21()), 64);
   }
   publishI2cRecoveryTelemetry();
@@ -1611,7 +1606,6 @@ void PianoKeyboard::resetClickpad(const char *why)
 {
   const bool active = fClickpad.forwarded() != 0u || fClickpad.releasePending();
   fClickpadFallbackActive = false;
-  fClickpadSettler.reset();
   const uint64_t t = nowUs();
   fClickpad.reset([this, t](uint32_t mask) { return sendClickpadButton(mask, t) == kIOReturnSuccess; });
   if (active) note("clickpad: released button (%s%s)", why, fClickpad.releasePending() ? "; retry pending" : "");
@@ -1628,7 +1622,6 @@ void PianoKeyboard::deliverMt2Batch(const pianokeyboard::mt2::TpFrame *frames, u
   for (unsigned i = 0; i < count; ++i) {
     pianokeyboard::mt2::TpFrame mtFrame = frames[i];
     const uint32_t phys = frames[i].buttons & 3u;
-    fClickpadSettler.filter(mtFrame, tsUs[i], phys);
     if (fHid[2]) {
       if (phys && !fClickpad.pressed()) ++fClickpadRawPresses;
       const bool enabled = __atomic_load_n(&gClickpadMode, __ATOMIC_ACQUIRE) != 0u;
@@ -1689,7 +1682,6 @@ void PianoKeyboard::tickMt2()
 void PianoKeyboard::releaseMt2()
 {
   fMtAssembler.reset();
-  fMtGuard.reset();
   resetClickpad("releaseMt2");
   PianoKeyboardHID *hid = fHid[1];
   if (hid && hid->mt2Active()) {
@@ -1980,7 +1972,6 @@ void PianoKeyboard::processTouchpadMt2(const Report &r, uint64_t frameUs, pianok
     }
     return;
   }
-  fMtGuard.filter(frame, now);
   if (frame.count) {
     ++fMtContactFrames;
     const auto &c0 = frame.c[0];
@@ -2006,10 +1997,7 @@ void PianoKeyboard::dispatch(const Report &r)
     const uint64_t now = nowMs();
     const bool rollover = fKeyFilter.filter(r.bytes, out);
     if (!rollover) {
-      if (Keys::newKey(fLastKeys, r.bytes)) {
-        fPointer.keyTyped(now);   // the typing guard
-        fMtGuard.keyTyped(now);
-      }
+      if (Keys::newKey(fLastKeys, r.bytes)) fPointer.keyTyped(now);   // the typing guard
       if (pianobacklight::keysEnabled()) pianobacklight::step(fBrightness.keyboard(r.bytes), "the cover");   // raw usages
       memcpy(fLastKeys, r.bytes, kKeyboardBytes);
     }

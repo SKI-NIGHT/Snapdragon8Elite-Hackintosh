@@ -539,176 +539,6 @@ class TpPacer {
   bool haveLast_ = false;
 };
 
-// ----------------------------------------------------------------------------- MT2 Input Guard (typing / resting thumb / screen veto)
-class Mt2InputGuard {
- public:
-  static constexpr unsigned kMaxEntries = 16u;
-  static constexpr int32_t kRestHysteresis = 150;
-  static constexpr int32_t kRestStayMove = 80;
-  static constexpr int32_t kRestWakeMove = 150;
-  static constexpr uint32_t kRestMinSepUm = 12000u;  // 12 mm minimum separation so close bottom-edge two-finger taps pass
-
-  void configure(uint32_t typingMs, bool restingThumb, bool invertY,
-                 bool (*tapVeto)(void *, uint32_t) = nullptr, void *tapVetoCtx = nullptr) {
-    typingMs_ = typingMs;
-    restingThumb_ = restingThumb;
-    invertY_ = invertY;
-    tapVeto_ = tapVeto;
-    tapVetoCtx_ = tapVetoCtx;
-  }
-
-  void keyTyped(uint64_t nowMs) {
-    lastKeyMs_ = nowMs;
-    typed_ = true;
-  }
-
-  void filter(TpFrame &f, uint64_t nowMs) {
-    bool present[kMaxEntries] = {};
-    const bool pressed = (f.buttons & 3u) != 0u;
-    for (unsigned i = 0; i < f.count && i < TpFrame::kMaxSlots; ++i) {
-      const TpContact &c = f.c[i];
-      if (!c.tip) continue;
-      if (Entry *e = findEntry(c.id)) present[e - entries_] = true;
-    }
-    for (unsigned i = 0; i < kMaxEntries; ++i)
-      if (entries_[i].active && !present[i]) entries_[i] = Entry{};
-
-    if (pressed) {
-      for (unsigned i = 0; i < kMaxEntries; ++i) {
-        if (entries_[i].active) {
-          entries_[i].suppressed = false;
-          entries_[i].typingHeld = false;
-        }
-      }
-    }
-
-    unsigned outCount = 0u;
-    for (unsigned i = 0; i < f.count && i < TpFrame::kMaxSlots; ++i) {
-      const TpContact c = f.c[i];
-      if (!c.tip) {
-        f.c[outCount++] = c;
-        continue;
-      }
-      const int32_t oy = orientedY(c.y);
-      Entry *e = findEntry(c.id);
-      if (!e) {
-        e = allocEntry(c.id);
-        if (e) {
-          e->downX = c.x;
-          e->downY = oy;
-          if (!pressed && typingMs_ && typed_ && nowMs >= lastKeyMs_ && (nowMs - lastKeyMs_) < typingMs_) {
-            e->suppressed = true;
-            e->typingHeld = true;
-            ++typingSuppressed_;
-          } else if (!pressed && tapVeto_ && tapVeto_(tapVetoCtx_, 0u)) {
-            e->suppressed = true;
-            ++vetoSuppressed_;
-          }
-          // Freeze resting classification on press-edge frames and require spacing from any partner above kRestY.
-          if (!pressed && !e->suppressed && restingThumb_ && c.confident && oy >= kRestY &&
-              restThumbQualifies(f, c.id, c.x, oy)) {
-            e->resting = true;
-            ++restingSuppressed_;
-          }
-        }
-      } else if (!pressed) {
-        const int32_t dx = c.x >= e->downX ? (c.x - e->downX) : (e->downX - c.x);
-        const int32_t dy = oy >= e->downY ? (oy - e->downY) : (e->downY - oy);
-        // Once the typing window has elapsed, let deliberate finger glides wake smoothly instead of feeling stuck.
-        if (e->typingHeld && (!typed_ || nowMs < lastKeyMs_ || (nowMs - lastKeyMs_) >= typingMs_) &&
-            (dx > kRestWakeMove || dy > kRestWakeMove)) {
-          e->suppressed = false;
-          e->typingHeld = false;
-        }
-        if (e->resting) {
-          if (oy < kRestY - kRestHysteresis || dx > kRestWakeMove || dy > kRestWakeMove) e->resting = false;
-        } else if (!e->suppressed && restingThumb_ && c.confident && oy >= kRestY &&
-                   dx <= kRestStayMove && dy <= kRestStayMove &&
-                   restThumbQualifies(f, c.id, c.x, oy)) {
-          e->resting = true;
-          ++restingSuppressed_;
-        }
-      }
-      if (e && (e->suppressed || e->resting)) continue;
-      f.c[outCount++] = c;
-    }
-    f.count = outCount;
-  }
-
-  void reset() {
-    for (unsigned i = 0; i < kMaxEntries; ++i) entries_[i] = Entry{};
-    typed_ = false;
-    lastKeyMs_ = 0;
-  }
-
-  uint32_t typingSuppressed() const { return typingSuppressed_; }
-  uint32_t restingSuppressed() const { return restingSuppressed_; }
-  uint32_t vetoSuppressed() const { return vetoSuppressed_; }
-
- private:
-  struct Entry {
-    uint8_t id = 0;
-    bool active = false;
-    bool suppressed = false;
-    bool typingHeld = false;
-    bool resting = false;
-    int32_t downX = 0, downY = 0;
-  };
-
-  int32_t orientedY(int32_t rawY) const {
-    const int32_t cy = rawY < 0 ? 0 : (rawY > int32_t(kTouchYMax) ? int32_t(kTouchYMax) : rawY);
-    return invertY_ ? (int32_t(kTouchYMax) - cy) : cy;
-  }
-  static uint64_t distSqUm(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
-    const uint64_t dx = uint64_t(x1 > x0 ? x1 - x0 : x0 - x1);
-    const uint64_t dy = uint64_t(y1 > y0 ? y1 - y0 : y0 - y1);
-    const uint64_t ux = dx * (kWidthHmm * 10ull) / kTouchXMax;
-    const uint64_t uy = dy * (kHeightHmm * 10ull) / kTouchYMax;
-    return ux * ux + uy * uy;
-  }
-  bool restThumbQualifies(const TpFrame &f, uint8_t id, int32_t cx, int32_t coy) const {
-    constexpr uint64_t kMinSepSq = uint64_t(kRestMinSepUm) * uint64_t(kRestMinSepUm);
-    bool farAbove = false;
-    for (unsigned i = 0; i < f.count && i < TpFrame::kMaxSlots; ++i) {
-      const TpContact &o = f.c[i];
-      if (!o.tip || !o.confident || o.id == id) continue;
-      const int32_t ooy = orientedY(o.y);
-      const uint64_t d2 = distSqUm(cx, coy, o.x, ooy);
-      if (d2 < kMinSepSq) return false;  // close companion finger (e.g. bottom-edge two-finger tap/scroll)
-      if (ooy < kRestY) farAbove = true;
-    }
-    return farAbove;
-  }
-
-  Entry *findEntry(uint8_t id) {
-    for (unsigned i = 0; i < kMaxEntries; ++i)
-      if (entries_[i].active && entries_[i].id == id) return &entries_[i];
-    return nullptr;
-  }
-
-  Entry *allocEntry(uint8_t id) {
-    for (unsigned i = 0; i < kMaxEntries; ++i) {
-      if (!entries_[i].active) {
-        entries_[i] = Entry{};
-        entries_[i].id = id;
-        entries_[i].active = true;
-        return &entries_[i];
-      }
-    }
-    return nullptr;
-  }
-
-  Entry entries_[kMaxEntries] = {};
-  uint32_t typingMs_ = 250u;
-  bool restingThumb_ = true;
-  bool invertY_ = false;
-  bool (*tapVeto_)(void *, uint32_t) = nullptr;
-  void *tapVetoCtx_ = nullptr;
-  uint64_t lastKeyMs_ = 0;
-  bool typed_ = false;
-  uint32_t typingSuppressed_ = 0, restingSuppressed_ = 0, vetoSuppressed_ = 0;
-};
-
 // ----------------------------------------------------------------------------- Clean-Room MIT MT2 Encoder
 enum TrackState : uint8_t { kTrackFree = 0, kTrackDown, kTrackBreaking, kTrackBroken };
 
@@ -803,11 +633,16 @@ class Mt2Encoder {
         continue;
       }
       if (!raw.tip) {
-        // Freeze last stable touch-down coordinates on lift-off so shrinking finger
-        // contact area during lift never injects centroid recoil into kStageBreak.
         // Note: Windows Precision Touchpad / Linux hid-multitouch MT_CLS_WIN_8 key off Tip Switch +
-        // Confidence (In Range may remain 0 on real WN8030 firmware).
-        if (tr) tr->seen = 2u;
+        // Confidence (In Range may remain 0 on real WN8030 firmware). Propagate live lift-off
+        // coordinates into kStageBreak so AppleMultitouchDriver preserves fast-flick inertia.
+        if (tr) {
+          tr->seen = 2u;  // lifting: BREAK then OUT on next tick
+          tr->x = cx;
+          tr->y = cy;
+          tr->x13 = toX13(cx, geom_.wq);
+          tr->y13 = toY13(cy, geom_.hq);
+        }
         continue;
       }
       if (tr) {
@@ -938,16 +773,14 @@ class Mt2Encoder {
     return m > 0xffffffffu ? 0xffffffffu : uint32_t(m);
   }
 
-  // Strict monotonic 21-bit millisecond clock: rounds sub-ms remainders without drift, preserves host alignment
-  // across idle pauses (clamping only mid-gesture stalls), and advances >= 1 ms across 2^21 wrap boundaries.
+  // Strict monotonic 21-bit millisecond clock: advances >= 1 ms per report and across 2^21 wrap boundaries.
   uint32_t stamp(uint64_t nowUs) {
     if (haveTime_ && nowUs < lastHostUs_ + 1000ull) ++stats_.timestampBumps;
     const uint64_t host = (haveTime_ && nowUs > lastHostUs_) ? (nowUs - lastHostUs_) : 1000ull;
-    const uint64_t maxGap = busy() ? 100000ull : 1000000000ull;
-    const uint64_t clamped = host < 1000ull ? 1000ull : (host > maxGap ? maxGap : host);
+    const uint64_t clamped = host < 1000ull ? 1000ull : (host > 100000ull ? 100000ull : host);
     uint64_t t = !haveTime_ ? 1000000ull : (devUs_ + clamped);
     if (haveTime_ && t < devUs_ + 1000ull) t = devUs_ + 1000ull;
-    uint64_t ms = (t + 500ull) / 1000ull;
+    uint64_t ms = t / 1000ull;
     if (haveTime_ && ms <= lastMs_) {
       ms = lastMs_ + 1ull;
       t = ms * 1000ull;
